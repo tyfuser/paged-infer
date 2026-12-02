@@ -11,6 +11,8 @@ A from-scratch **C++17 + Python LLM Inference Serving Engine Core** implementing
 - **GQA PagedAttention Decode Kernel (`paged_attention_decode`)**: Numerically stable online-softmax decode kernel over non-contiguous physical KV blocks (`[num_blocks, num_kv_heads, block_size, head_dim]`), verified to `< 1e-7` max absolute error against dense attention.
 - **Iteration-Level Scheduler (`IterationScheduler`)**: Supports **Static Batching**, **Continuous Batching**, **Chunked Prefill** (decode-first token budgeting), and **LIFO Preemption (Recompute)** under KV memory pressure.
 - **MoE Top-K Router Diagnostics (`route_moe_tokens`)**: DeepSeek / Qwen-MoE style Top-K softmax gating, capacity-factor drop accounting, load-imbalance ratio, and auxiliary load-balancing loss.
+- **Portable CUDA / ROCm-HIP Kernel ([`cuda/paged_attention_kernel.cu`](cuda/paged_attention_kernel.cu))**: Single-source GQA PagedAttention decode kernel with compile-time Warp-32 (CUDA) / Wavefront-64 (ROCm/Hygon DCU HIP) butterfly reductions and bank-conflict-free padded shared memory; see [HIP Wavefront-64 Porting Notes](docs/hip_wavefront64_porting.md).
+- **OpenAI-Compatible SSE Server & Prometheus `/metrics` ([`python/paged_infer/server.py`](python/paged_infer/server.py))**: Zero-dependency streaming `/v1/chat/completions`, `/v1/models`, `/health`, and Prometheus exposition metrics backed by the native C++17 engine.
 - **Zero-Friction C ABI + Python Bindings**: Compiles to a native shared library (`libpaged_infer.so/.dylib`) invoked directly from Python via `ctypes`.
 
 ---
