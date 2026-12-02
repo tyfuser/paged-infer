@@ -42,33 +42,53 @@ struct PinferHeader {
 };
 static_assert(sizeof(PinferHeader) == 64, "PinferHeader must be 64 bytes");
 
-MatrixView consume_matrix(const uint8_t*& ptr, int32_t rows, int32_t cols, int32_t quant_type) {
+MatrixView consume_matrix(const uint8_t*& ptr, const uint8_t* end, int32_t rows, int32_t cols, int32_t quant_type) {
+    if (quant_type != 0 && (cols % kQ8GroupSize != 0)) {
+        throw std::runtime_error("Quantized matrix cols must be divisible by group size 32");
+    }
     MatrixView mv;
     mv.rows = rows;
     mv.cols = cols;
     mv.quant_type = quant_type;
+    size_t bytes = 0;
     if (quant_type == 0) {
+        bytes = static_cast<size_t>(rows) * cols * sizeof(float);
+        if (static_cast<size_t>(end - ptr) < bytes) throw std::runtime_error("Truncated .pinfer FP32 matrix");
         mv.fp32_data = reinterpret_cast<const float*>(ptr);
-        ptr += static_cast<size_t>(rows) * cols * sizeof(float);
+        ptr += bytes;
     } else if (quant_type == 1) {
         const size_t num_groups = static_cast<size_t>(rows) * (cols / kQ8GroupSize);
+        const size_t scale_bytes = num_groups * sizeof(float);
+        const size_t data_bytes = static_cast<size_t>(rows) * cols * sizeof(int8_t);
+        if (static_cast<size_t>(end - ptr) < scale_bytes + data_bytes) {
+            throw std::runtime_error("Truncated .pinfer Q8_0 matrix");
+        }
         mv.q8_scales = reinterpret_cast<const float*>(ptr);
-        ptr += num_groups * sizeof(float);
+        ptr += scale_bytes;
         mv.q8_data = reinterpret_cast<const int8_t*>(ptr);
-        ptr += static_cast<size_t>(rows) * cols * sizeof(int8_t);
+        ptr += data_bytes;
     } else {
         const size_t num_groups = static_cast<size_t>(rows) * (cols / kQ8GroupSize);
+        const size_t scale_bytes = num_groups * sizeof(float);
+        const size_t data_bytes = static_cast<size_t>(rows) * (cols / 2) * sizeof(uint8_t);
+        if (static_cast<size_t>(end - ptr) < scale_bytes + data_bytes) {
+            throw std::runtime_error("Truncated .pinfer Q4_0 matrix");
+        }
         mv.q8_scales = reinterpret_cast<const float*>(ptr);
-        ptr += num_groups * sizeof(float);
+        ptr += scale_bytes;
         mv.q4_data = reinterpret_cast<const uint8_t*>(ptr);
-        ptr += static_cast<size_t>(rows) * (cols / 2) * sizeof(uint8_t);
+        ptr += data_bytes;
     }
     return mv;
 }
 
-const float* consume_vec(const uint8_t*& ptr, int32_t n) {
+const float* consume_vec(const uint8_t*& ptr, const uint8_t* end, int32_t n) {
+    const size_t bytes = static_cast<size_t>(n) * sizeof(float);
+    if (static_cast<size_t>(end - ptr) < bytes) {
+        throw std::runtime_error("Truncated .pinfer FP32 vector");
+    }
     const float* p = reinterpret_cast<const float*>(ptr);
-    ptr += static_cast<size_t>(n) * sizeof(float);
+    ptr += bytes;
     return p;
 }
 }  // namespace
@@ -180,52 +200,63 @@ QwenPagedEngine::QwenPagedEngine(
         throw std::runtime_error("mmap failed for: " + model_path);
     }
 
-    const auto* hdr = reinterpret_cast<const PinferHeader*>(mmap_ptr_);
-    if (std::memcmp(hdr->magic, "PINF", 4) != 0 || hdr->version != 1) {
-        throw std::runtime_error("Unsupported .pinfer magic or version");
+    int32_t q_dim = 0;
+    int32_t kv_dim = 0;
+    try {
+        const auto* hdr = reinterpret_cast<const PinferHeader*>(mmap_ptr_);
+        if (std::memcmp(hdr->magic, "PINF", 4) != 0 || hdr->version != 1) {
+            throw std::runtime_error("Unsupported .pinfer magic or version");
+        }
+
+        cfg_.quant_type = hdr->quant_type;
+        cfg_.hidden_size = hdr->hidden_size;
+        cfg_.intermediate_size = hdr->intermediate_size;
+        cfg_.num_layers = hdr->num_layers;
+        cfg_.num_q_heads = hdr->num_q_heads;
+        cfg_.num_kv_heads = hdr->num_kv_heads;
+        cfg_.head_dim = hdr->head_dim;
+        cfg_.vocab_size = hdr->vocab_size;
+        cfg_.tie_word_embeddings = hdr->tie_word_embeddings;
+        cfg_.rms_norm_eps = hdr->rms_norm_eps;
+        cfg_.rope_theta = hdr->rope_theta;
+
+        const int32_t hw = static_cast<int32_t>(std::thread::hardware_concurrency());
+        num_threads_ = (num_threads > 0) ? num_threads : std::max(1, std::min(8, hw));
+        pool_ = std::make_unique<ThreadPool>(num_threads_);
+
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mmap_ptr_) + sizeof(PinferHeader);
+        const uint8_t* end = reinterpret_cast<const uint8_t*>(mmap_ptr_) + mmap_size_;
+        q_dim = cfg_.num_q_heads * cfg_.head_dim;
+        kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
+
+        embed_tokens_ = consume_matrix(ptr, end, cfg_.vocab_size, cfg_.hidden_size, cfg_.quant_type);
+        layers_.resize(cfg_.num_layers);
+        for (int32_t l = 0; l < cfg_.num_layers; ++l) {
+            auto& lw = layers_[l];
+            lw.input_norm = consume_vec(ptr, end, cfg_.hidden_size);
+            lw.q_proj = consume_matrix(ptr, end, q_dim, cfg_.hidden_size, cfg_.quant_type);
+            lw.q_bias = consume_vec(ptr, end, q_dim);
+            lw.k_proj = consume_matrix(ptr, end, kv_dim, cfg_.hidden_size, cfg_.quant_type);
+            lw.k_bias = consume_vec(ptr, end, kv_dim);
+            lw.v_proj = consume_matrix(ptr, end, kv_dim, cfg_.hidden_size, cfg_.quant_type);
+            lw.v_bias = consume_vec(ptr, end, kv_dim);
+            lw.o_proj = consume_matrix(ptr, end, cfg_.hidden_size, q_dim, cfg_.quant_type);
+            lw.post_attn_norm = consume_vec(ptr, end, cfg_.hidden_size);
+            lw.gate_proj = consume_matrix(ptr, end, cfg_.intermediate_size, cfg_.hidden_size, cfg_.quant_type);
+            lw.up_proj = consume_matrix(ptr, end, cfg_.intermediate_size, cfg_.hidden_size, cfg_.quant_type);
+            lw.down_proj = consume_matrix(ptr, end, cfg_.hidden_size, cfg_.intermediate_size, cfg_.quant_type);
+        }
+        final_norm_ = consume_vec(ptr, end, cfg_.hidden_size);
+        lm_head_ = cfg_.tie_word_embeddings
+                       ? embed_tokens_
+                       : consume_matrix(ptr, end, cfg_.vocab_size, cfg_.hidden_size, cfg_.quant_type);
+    } catch (...) {
+        ::munmap(mmap_ptr_, mmap_size_);
+        mmap_ptr_ = nullptr;
+        ::close(fd_);
+        fd_ = -1;
+        throw;
     }
-
-    cfg_.quant_type = hdr->quant_type;
-    cfg_.hidden_size = hdr->hidden_size;
-    cfg_.intermediate_size = hdr->intermediate_size;
-    cfg_.num_layers = hdr->num_layers;
-    cfg_.num_q_heads = hdr->num_q_heads;
-    cfg_.num_kv_heads = hdr->num_kv_heads;
-    cfg_.head_dim = hdr->head_dim;
-    cfg_.vocab_size = hdr->vocab_size;
-    cfg_.tie_word_embeddings = hdr->tie_word_embeddings;
-    cfg_.rms_norm_eps = hdr->rms_norm_eps;
-    cfg_.rope_theta = hdr->rope_theta;
-
-    const int32_t hw = static_cast<int32_t>(std::thread::hardware_concurrency());
-    num_threads_ = (num_threads > 0) ? num_threads : std::max(1, std::min(8, hw));
-    pool_ = std::make_unique<ThreadPool>(num_threads_);
-
-    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mmap_ptr_) + sizeof(PinferHeader);
-    const int32_t q_dim = cfg_.num_q_heads * cfg_.head_dim;
-    const int32_t kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
-
-    embed_tokens_ = consume_matrix(ptr, cfg_.vocab_size, cfg_.hidden_size, cfg_.quant_type);
-    layers_.resize(cfg_.num_layers);
-    for (int32_t l = 0; l < cfg_.num_layers; ++l) {
-        auto& lw = layers_[l];
-        lw.input_norm = consume_vec(ptr, cfg_.hidden_size);
-        lw.q_proj = consume_matrix(ptr, q_dim, cfg_.hidden_size, cfg_.quant_type);
-        lw.q_bias = consume_vec(ptr, q_dim);
-        lw.k_proj = consume_matrix(ptr, kv_dim, cfg_.hidden_size, cfg_.quant_type);
-        lw.k_bias = consume_vec(ptr, kv_dim);
-        lw.v_proj = consume_matrix(ptr, kv_dim, cfg_.hidden_size, cfg_.quant_type);
-        lw.v_bias = consume_vec(ptr, kv_dim);
-        lw.o_proj = consume_matrix(ptr, cfg_.hidden_size, q_dim, cfg_.quant_type);
-        lw.post_attn_norm = consume_vec(ptr, cfg_.hidden_size);
-        lw.gate_proj = consume_matrix(ptr, cfg_.intermediate_size, cfg_.hidden_size, cfg_.quant_type);
-        lw.up_proj = consume_matrix(ptr, cfg_.intermediate_size, cfg_.hidden_size, cfg_.quant_type);
-        lw.down_proj = consume_matrix(ptr, cfg_.hidden_size, cfg_.intermediate_size, cfg_.quant_type);
-    }
-    final_norm_ = consume_vec(ptr, cfg_.hidden_size);
-    lm_head_ = cfg_.tie_word_embeddings
-                   ? embed_tokens_
-                   : consume_matrix(ptr, cfg_.vocab_size, cfg_.hidden_size, cfg_.quant_type);
 
     kv_manager_ = std::make_unique<KVBlockManager>(num_kv_blocks, block_size, enable_prefix_cache);
     const size_t layer_kv_elems =

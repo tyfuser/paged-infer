@@ -6,14 +6,14 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](python/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
-A from-scratch **C++17 + ARM NEON + Python LLM Inference Engine** (inspired by `llama2.c` × `nano-vllm`) that runs **real HuggingFace `Qwen2.5-0.5B-Instruct` weights** end-to-end with zero PyTorch runtime dependency, backed by **Paged KV-Cache memory management**, **Automatic Prefix Caching (APC)**, **GQA PagedAttention**, **Q8_0 quantization**, and an **OpenAI-compatible SSE server + Prometheus `/metrics`**.
+A from-scratch **C++17 + ARM NEON + CUDA/HIP + Python LLM Inference Engine** (inspired by `llama2.c` × `nano-vllm`) that runs **real HuggingFace `Qwen2.5-0.5B-Instruct` weights** end-to-end with zero PyTorch runtime dependency, backed by **Paged KV-Cache memory management**, **Automatic Prefix Caching (APC)**, **GQA PagedAttention**, **FP32 / Q8_0 / Q4_0 quantization**, and an **OpenAI-compatible SSE server + Prometheus `/metrics`**.
 
 ### Core Capabilities
-- **Real End-to-End C++17 Qwen2.5 Transformer Engine ([`qwen_model.cpp`](cpp/src/qwen_model.cpp))**: `mmap` zero-copy `.pinfer` checkpoint loading (FP32 & group-32 **Q8_0** with **ARM NEON SIMD** + multi-threaded GEMV), RMSNorm, RoPE (`theta=1e6`), SwiGLU MLP, and GQA PagedAttention writing directly into non-contiguous physical KV blocks.
+- **Real End-to-End C++17 Qwen2.5 Transformer Engine ([`qwen_model.cpp`](cpp/src/qwen_model.cpp))**: `mmap` zero-copy `.pinfer` checkpoint loading (**FP32**, group-32 **Q8_0**, and 4-bit **Q4_0** with **ARM NEON SIMD** + persistent worker ThreadPool GEMV), RMSNorm, RoPE (`theta=1e6`), SwiGLU MLP, and GQA PagedAttention writing directly into non-contiguous physical KV blocks.
 - **Paged KV-Cache Manager & Automatic Prefix Caching ([`kv_block_manager.cpp`](cpp/src/kv_block_manager.cpp))**: O(1) physical block allocator, per-sequence `BlockTable`, reference counting + Copy-on-Write (CoW), and hash-chained LRU Prefix Caching that **skips prefill forward passes on shared prefix blocks** with exact output equivalence.
-- **Portable CUDA / ROCm-HIP Kernel ([`cuda/paged_attention_kernel.cu`](cuda/paged_attention_kernel.cu))**: Single-source GQA PagedAttention decode kernel with compile-time Warp-32 (CUDA) / Wavefront-64 (ROCm/Hygon DCU HIP) butterfly reductions and bank-conflict-free padded shared memory; see [HIP Wavefront-64 Porting Notes](docs/hip_wavefront64_porting.md).
-- **Serving Scheduler & MoE Router ([`scheduler.cpp`](cpp/src/scheduler.cpp), [`moe_router.cpp`](cpp/src/moe_router.cpp))**: Iteration-level Continuous Batching, Chunked Prefill, LIFO Preemption, and DeepSeek/Qwen-MoE Top-K routing diagnostics.
-- **OpenAI-Compatible SSE Server & Prometheus `/metrics` ([`server.py`](python/paged_infer/server.py))**: Streams real Qwen2.5-0.5B tokens over `/v1/chat/completions` and exposes `/metrics`.
+- **Portable CUDA / ROCm-HIP Kernels ([`cuda/paged_attention_kernel.cu`](cuda/paged_attention_kernel.cu), [`cuda/bench_cuda_fp16_splitkv.cu`](cuda/bench_cuda_fp16_splitkv.cu))**: Single-source GQA PagedAttention decode kernels with full SIMD utilization on both CUDA Warp-32 (`float4`) and ROCm/Hygon DCU Wavefront-64 (`float2`), plus FP16 2-stage FlashDecoding Split-KV; see [HIP Wavefront-64 Porting Notes](docs/hip_wavefront64_porting.md).
+- **Serving Scheduler & MoE Router ([`scheduler.cpp`](cpp/src/scheduler.cpp), [`moe_router.cpp`](cpp/src/moe_router.cpp))**: Discrete-event iteration-level Continuous Batching, Chunked Prefill, LIFO Preemption, and DeepSeek/Qwen-MoE Top-K routing diagnostics.
+- **CLI, OpenAI-Compatible SSE Server & Prometheus `/metrics` ([`cli.py`](python/paged_infer/cli.py), [`server.py`](python/paged_infer/server.py))**: Streams real Qwen2.5-0.5B tokens over `/v1/chat/completions` (mutex-guarded for concurrent HTTP safety) and exposes `/metrics`.
 
 ---
 
@@ -21,21 +21,19 @@ A from-scratch **C++17 + ARM NEON + Python LLM Inference Engine** (inspired by `
 
 ```mermaid
 flowchart LR
-    HF["HuggingFace Safetensors\n(Qwen2.5-0.5B-Instruct)"] -->|export_qwen.py| Bin[".pinfer mmap\n(FP32 / Q8_0)"]
-    Bin --> Eng["C++17 QwenPagedEngine\n(ARM NEON GEMV · RMSNorm · RoPE · SwiGLU)"]
+    HF["HuggingFace Safetensors\n(Qwen2.5-0.5B-Instruct)"] -->|export_qwen.py| Bin[".pinfer mmap\n(FP32 / Q8_0 / Q4_0)"]
+    Bin --> Eng["C++17 QwenPagedEngine\n(ARM NEON · ThreadPool · RMSNorm · RoPE)"]
     Eng <--> KVM["KVBlockManager\n(BlockTable · RefCount · CoW · APC LRU)"]
     Eng --> Attn["GQA PagedAttention\n(C++17 CPU / CUDA-HIP Kernel)"]
     KVM --> Attn
-    Eng --> Srv["OpenAI SSE Server\n(/v1/chat/completions · /metrics)"]
+    Eng --> Srv["CLI & OpenAI SSE Server\n(/v1/chat/completions · /metrics)"]
 ```
 
 ---
 
-## Real Model Benchmarks (`Qwen/Qwen2.5-0.5B-Instruct`)
+## Real Hardware Benchmarks
 
-Measured end-to-end on Apple Silicon (`Apple Clang 21`, `-std=c++17 -O3`, zero PyTorch runtime) via [`scripts/verify_qwen_parity.py`](scripts/verify_qwen_parity.py) against a pure PyTorch FP32 reference forward pass:
-
-### 1. Real `NVIDIA A800-SXM4-80GB` CUDA PagedAttention Kernel Benchmark (v1 vs v2)
+### 1. Real `NVIDIA A800-SXM4-80GB` CUDA PagedAttention Kernel Benchmark (v1 vs v2 vs v3)
 
 Measured on **`NVIDIA A800-SXM4-80GB` (SM 8.0, `nvcc 12.6`, `-O3 -arch=sm_80`)** via [`cuda/bench_cuda_paged_attn.cu`](cuda/bench_cuda_paged_attn.cu) (`Q=32, KV=8 GQA, D=128, Block=16`, FP32):
 - **v1**: 1-warp (32 threads) per block, scalar KV loads, shared-memory accumulation (`max_abs_err = 6.706e-08`)
@@ -55,7 +53,9 @@ Measured on **`NVIDIA A800-SXM4-80GB` (SM 8.0, `nvcc 12.6`, `-O3 -arch=sm_80`)**
   - `Batch=1, Seq=2048 (splits=8)`: **`58.4 us`** (**31.0x** faster than v1 `1,810.3 us`, **3.73x** faster than v2 `217.7 us`)
   - `Batch=1, Seq=8192 (splits=16)`: **`203.0 us`**
 
-### 2. Real `Qwen2.5-0.5B-Instruct` Quantization, PyTorch Parity & Prefix Caching Stopwatch (CPU)
+### 2. Real `Qwen2.5-0.5B-Instruct` End-to-End Inference, PyTorch Parity & Prefix Caching (Apple Silicon CPU)
+
+Measured end-to-end on Apple Silicon (`Apple Clang 21`, `-std=c++17 -O3`, zero PyTorch runtime) via [`scripts/verify_qwen_parity.py`](scripts/verify_qwen_parity.py) against a pure PyTorch FP32 reference forward pass:
 
 | Precision / Optimization | Checkpoint Size | PyTorch Logits CosSim | Top-1 Match | Decode Speed (CPU) | Cold TTFT (56 tok) | Warm APC TTFT (32 cached) | Real TTFT Speedup |
 | :--- | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
@@ -68,9 +68,11 @@ Sample real output generated by C++17 `QwenPagedEngine` (Q8_0):
 > **Prompt:** `What is PagedAttention?`  
 > **Output:** *"PagedAttention is a type of attention mechanism designed for large-scale language models, such as those used in GPT and T5. It uses a memory layout that allows for efficient memory management..."*
 
-### 2. Serving Scheduler Policy Comparison (`make bench`)
+---
 
-64 mixed-length requests with a 256-token shared system prompt (`block_size=16`, `total_kv_blocks=512`):
+## Discrete-Event Serving Scheduler Simulation (`make bench`)
+
+Analytical serving policy comparison (`cpp/benchmarks/bench_engine.cpp`, **discrete-event scheduler simulation**, not real Qwen2.5-0.5B throughput) across 64 mixed-length requests with a 256-token shared system prompt (`block_size=16`, `total_kv_blocks=512`):
 
 | Policy | Throughput (tok/s) | TTFT p50 (ms) | TTFT p95 (ms) | TPOT p95 (ms) | Prefix Hit | Peak KV Util |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -80,9 +80,9 @@ __global__ void paged_attention_decode_kernel(
     const int32_t group_size = num_q_heads / num_kv_heads;
     const int32_t kv_head_idx = q_head_idx / group_size;
 
-    // Padded shared memory (+1 float) to eliminate 32-bank conflicts during head accumulation
-    __shared__ float smem_q[HEAD_DIM + 1];
-    __shared__ float smem_acc[HEAD_DIM + 1];
+    // Contiguous 1D shared buffers accessed at unit stride (conflict-free across banks)
+    __shared__ float smem_q[HEAD_DIM];
+    __shared__ float smem_acc[HEAD_DIM];
 
     const float* q_ptr =
         query + (static_cast<size_t>(seq_idx) * num_q_heads + q_head_idx) * HEAD_DIM;
@@ -181,14 +181,20 @@ __global__ void paged_attention_decode_v2_d128_kernel(
     const int32_t group_size = num_q_heads / num_kv_heads;
     const int32_t kv_head_idx = q_head_idx / group_size;
 
-    // Each lane owns a contiguous float4 slice of HEAD_DIM=128 (for Warp-32: 32 * 4 = 128)
-    const int32_t vec_idx = lane * 4;
+    // Full SIMD lane utilization across both architectures:
+    // - CUDA Warp-32:      32 lanes x float4 (4 floats) = 128 (HEAD_DIM)
+    // - HIP Wavefront-64:  64 lanes x float2 (2 floats) = 128 (HEAD_DIM)
+    constexpr int VEC_WIDTH = HEAD_DIM / PI_WARP_SIZE;  // 4 on CUDA, 2 on HIP
+    const int32_t vec_idx = lane * VEC_WIDTH;
     const float* q_ptr =
         query + (static_cast<size_t>(seq_idx) * num_q_heads + q_head_idx) * HEAD_DIM;
 
-    float4 q_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (vec_idx < HEAD_DIM) {
-        q_reg = *reinterpret_cast<const float4*>(q_ptr + vec_idx);
+    float q_reg[VEC_WIDTH];
+    float acc_reg[VEC_WIDTH];
+#pragma unroll
+    for (int i = 0; i < VEC_WIDTH; ++i) {
+        q_reg[i] = q_ptr[vec_idx + i];
+        acc_reg[i] = 0.0f;
     }
 
     const int32_t* seq_block_table =
@@ -201,7 +207,6 @@ __global__ void paged_attention_decode_v2_d128_kernel(
 
     float m_i = -FLT_MAX;
     float l_i = 0.0f;
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     // Distribute physical KV blocks across NUM_WARPS warps
     for (int32_t lb = warp_id; lb < num_logical_blocks; lb += NUM_WARPS) {
@@ -216,31 +221,38 @@ __global__ void paged_attention_decode_v2_d128_kernel(
             static_cast<size_t>(kv_head_idx) * kv_head_stride;
 
         for (int32_t t = 0; t < tokens_in_blk; ++t) {
+            const float* k_t = k_blk_base + static_cast<size_t>(t) * HEAD_DIM + vec_idx;
+            const float* v_t = v_blk_base + static_cast<size_t>(t) * HEAD_DIM + vec_idx;
             float partial_dot = 0.0f;
-            float4 v_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (vec_idx < HEAD_DIM) {
-                const float4 k_reg = *reinterpret_cast<const float4*>(
-                    k_blk_base + static_cast<size_t>(t) * HEAD_DIM + vec_idx);
-                v_reg = *reinterpret_cast<const float4*>(
-                    v_blk_base + static_cast<size_t>(t) * HEAD_DIM + vec_idx);
-                partial_dot = q_reg.x * k_reg.x + q_reg.y * k_reg.y +
-                              q_reg.z * k_reg.z + q_reg.w * k_reg.w;
-            }
+#if PI_WARP_SIZE == 32
+            const float4 k_v = *reinterpret_cast<const float4*>(k_t);
+            const float4 v_v = *reinterpret_cast<const float4*>(v_t);
+            partial_dot = q_reg[0] * k_v.x + q_reg[1] * k_v.y + q_reg[2] * k_v.z + q_reg[3] * k_v.w;
+#else
+            const float2 k_v = *reinterpret_cast<const float2*>(k_t);
+            const float2 v_v = *reinterpret_cast<const float2*>(v_t);
+            partial_dot = q_reg[0] * k_v.x + q_reg[1] * k_v.y;
+#endif
             const float score = warp_reduce_sum(partial_dot) * scale;
             const float m_new = fmaxf(m_i, score);
             const float alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - m_new);
             const float p = expf(score - m_new);
 
             l_i = l_i * alpha + p;
-            acc.x = acc.x * alpha + p * v_reg.x;
-            acc.y = acc.y * alpha + p * v_reg.y;
-            acc.z = acc.z * alpha + p * v_reg.z;
-            acc.w = acc.w * alpha + p * v_reg.w;
+#if PI_WARP_SIZE == 32
+            acc_reg[0] = acc_reg[0] * alpha + p * v_v.x;
+            acc_reg[1] = acc_reg[1] * alpha + p * v_v.y;
+            acc_reg[2] = acc_reg[2] * alpha + p * v_v.z;
+            acc_reg[3] = acc_reg[3] * alpha + p * v_v.w;
+#else
+            acc_reg[0] = acc_reg[0] * alpha + p * v_v.x;
+            acc_reg[1] = acc_reg[1] * alpha + p * v_v.y;
+#endif
             m_i = m_new;
         }
     }
 
-    // Cross-warp online-softmax merge in shared memory (once per block)
+    // Cross-warp online-softmax merge in 2D padded shared memory (once per block)
     __shared__ float smem_m[NUM_WARPS];
     __shared__ float smem_l[NUM_WARPS];
     __shared__ float smem_out[NUM_WARPS][HEAD_DIM + 4];
@@ -249,38 +261,39 @@ __global__ void paged_attention_decode_v2_d128_kernel(
         smem_m[warp_id] = m_i;
         smem_l[warp_id] = l_i;
     }
-    if (vec_idx < HEAD_DIM) {
-        *reinterpret_cast<float4*>(&smem_out[warp_id][vec_idx]) = acc;
+#pragma unroll
+    for (int i = 0; i < VEC_WIDTH; ++i) {
+        smem_out[warp_id][vec_idx + i] = acc_reg[i];
     }
     __syncthreads();
 
-    if (warp_id == 0 && vec_idx < HEAD_DIM) {
+    if (warp_id == 0) {
         float m_global = -FLT_MAX;
         for (int w = 0; w < NUM_WARPS; ++w) {
             m_global = fmaxf(m_global, smem_m[w]);
         }
         float l_global = 0.0f;
-        float4 final_acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float final_acc[VEC_WIDTH];
+#pragma unroll
+        for (int i = 0; i < VEC_WIDTH; ++i) final_acc[i] = 0.0f;
+
         for (int w = 0; w < NUM_WARPS; ++w) {
             if (smem_l[w] > 0.0f) {
                 const float scale_w = expf(smem_m[w] - m_global);
                 l_global += smem_l[w] * scale_w;
-                const float4 a = *reinterpret_cast<const float4*>(&smem_out[w][vec_idx]);
-                final_acc.x += a.x * scale_w;
-                final_acc.y += a.y * scale_w;
-                final_acc.z += a.z * scale_w;
-                final_acc.w += a.w * scale_w;
+#pragma unroll
+                for (int i = 0; i < VEC_WIDTH; ++i) {
+                    final_acc[i] += smem_out[w][vec_idx + i] * scale_w;
+                }
             }
         }
         const float inv_l = 1.0f / fmaxf(l_global, 1e-12f);
-        final_acc.x *= inv_l;
-        final_acc.y *= inv_l;
-        final_acc.z *= inv_l;
-        final_acc.w *= inv_l;
-
         float* out_ptr =
             output + (static_cast<size_t>(seq_idx) * num_q_heads + q_head_idx) * HEAD_DIM;
-        *reinterpret_cast<float4*>(out_ptr + vec_idx) = final_acc;
+#pragma unroll
+        for (int i = 0; i < VEC_WIDTH; ++i) {
+            out_ptr[vec_idx + i] = final_acc[i] * inv_l;
+        }
     }
 }
 

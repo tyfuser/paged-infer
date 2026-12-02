@@ -64,6 +64,7 @@ def create_server(
     qwen_engine: Optional[QwenEngine] = None,
 ) -> Tuple[ThreadingHTTPServer, MetricsState]:
     metrics = MetricsState()
+    engine_lock = threading.Lock()
     if qwen_engine is None:
         m_path = os.getenv("PAGED_INFER_MODEL")
         t_path = os.getenv("PAGED_INFER_TOKENIZER")
@@ -120,7 +121,9 @@ def create_server(
             if qwen_engine is not None:
                 sys_msg = next((m.get("content", "") for m in messages if m.get("role") == "system"), "You are a helpful assistant.")
                 usr_msg = " ".join(m.get("content", "") for m in messages if m.get("role") == "user")
-                gen = qwen_engine.chat(sys_msg, usr_msg, max_new_tokens=max_tokens)
+                with engine_lock:
+                    gen = qwen_engine.chat(sys_msg, usr_msg, max_new_tokens=max_tokens)
+                    tokens = [qwen_engine.tokenizer.decode([tid]) for tid in gen.token_ids]
                 hit_ratio = gen.cached_prefix_tokens / max(gen.prompt_tokens, 1)
                 metrics.record(
                     generated_tokens=len(gen.token_ids),
@@ -129,7 +132,6 @@ def create_server(
                     kv_util=0.0,
                     hit_rate=hit_ratio,
                 )
-                tokens = [qwen_engine.tokenizer.decode([tid]) for tid in gen.token_ids]
                 prompt_tok_count = gen.prompt_tokens
                 gen_tok_count = len(gen.token_ids)
             else:
