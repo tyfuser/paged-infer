@@ -3,11 +3,13 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import threading
 import time
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from .engine import Policy, SimulationRequest, run_simulation
+from .qwen import QwenEngine
 
 
 class MetricsState:
@@ -56,8 +58,17 @@ class MetricsState:
             )
 
 
-def create_server(host: str = "127.0.0.1", port: int = 8080) -> Tuple[ThreadingHTTPServer, MetricsState]:
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    qwen_engine: Optional[QwenEngine] = None,
+) -> Tuple[ThreadingHTTPServer, MetricsState]:
     metrics = MetricsState()
+    if qwen_engine is None:
+        m_path = os.getenv("PAGED_INFER_MODEL")
+        t_path = os.getenv("PAGED_INFER_TOKENIZER")
+        if m_path and t_path:
+            qwen_engine = QwenEngine(m_path, t_path, enable_prefix_cache=True)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -103,31 +114,48 @@ def create_server(host: str = "127.0.0.1", port: int = 8080) -> Tuple[ThreadingH
             raw = self.rfile.read(length) if length > 0 else b"{}"
             req = json.loads(raw.decode("utf-8"))
             messages = req.get("messages", [])
-            prompt_text = " ".join(m.get("content", "") for m in messages)
-            prompt_len = max(16, len(prompt_text.split()) * 2)
-            max_tokens = min(int(req.get("max_tokens", 16)), 128)
+            max_tokens = min(int(req.get("max_tokens", 64)), 256)
             stream = bool(req.get("stream", False))
 
-            sim = run_simulation(
-                [SimulationRequest(0.0, prompt_len, max_tokens, shared_prefix_len=min(16, prompt_len))],
-                policy=Policy.CHUNKED_PREFILL,
-                enable_prefix_cache=True,
-            )
-            metrics.record(
-                generated_tokens=sim.total_generated_tokens,
-                throughput=sim.throughput_tok_per_s,
-                ttft_p95=sim.ttft_p95_ms,
-                kv_util=sim.peak_kv_utilization,
-                hit_rate=sim.prefix_cache_hit_rate,
-            )
-
-            tokens = [
-                f"[paged-infer] ",
-                f"scheduled {prompt_len} prompt tokens ",
-                f"-> {sim.total_generated_tokens} decode tokens ",
-                f"(throughput={sim.throughput_tok_per_s:.1f} tok/s, ",
-                f"ttft_p95={sim.ttft_p95_ms:.1f} ms).",
-            ]
+            if qwen_engine is not None:
+                sys_msg = next((m.get("content", "") for m in messages if m.get("role") == "system"), "You are a helpful assistant.")
+                usr_msg = " ".join(m.get("content", "") for m in messages if m.get("role") == "user")
+                gen = qwen_engine.chat(sys_msg, usr_msg, max_new_tokens=max_tokens)
+                hit_ratio = gen.cached_prefix_tokens / max(gen.prompt_tokens, 1)
+                metrics.record(
+                    generated_tokens=len(gen.token_ids),
+                    throughput=gen.decode_tok_per_s,
+                    ttft_p95=gen.ttft_ms,
+                    kv_util=0.0,
+                    hit_rate=hit_ratio,
+                )
+                tokens = [qwen_engine.tokenizer.decode([tid]) for tid in gen.token_ids]
+                prompt_tok_count = gen.prompt_tokens
+                gen_tok_count = len(gen.token_ids)
+            else:
+                prompt_text = " ".join(m.get("content", "") for m in messages)
+                prompt_len = max(16, len(prompt_text.split()) * 2)
+                sim = run_simulation(
+                    [SimulationRequest(0.0, prompt_len, max_tokens, shared_prefix_len=min(16, prompt_len))],
+                    policy=Policy.CHUNKED_PREFILL,
+                    enable_prefix_cache=True,
+                )
+                metrics.record(
+                    generated_tokens=sim.total_generated_tokens,
+                    throughput=sim.throughput_tok_per_s,
+                    ttft_p95=sim.ttft_p95_ms,
+                    kv_util=sim.peak_kv_utilization,
+                    hit_rate=sim.prefix_cache_hit_rate,
+                )
+                tokens = [
+                    "[paged-infer] ",
+                    f"scheduled {prompt_len} prompt tokens ",
+                    f"-> {sim.total_generated_tokens} decode tokens ",
+                    f"(throughput={sim.throughput_tok_per_s:.1f} tok/s, ",
+                    f"ttft_p95={sim.ttft_p95_ms:.1f} ms).",
+                ]
+                prompt_tok_count = sim.total_prompt_tokens
+                gen_tok_count = sim.total_generated_tokens
             created = int(time.time())
             completion_id = f"chatcmpl-pi-{created}"
 
@@ -147,9 +175,9 @@ def create_server(host: str = "127.0.0.1", port: int = 8080) -> Tuple[ThreadingH
                             }
                         ],
                         "usage": {
-                            "prompt_tokens": sim.total_prompt_tokens,
-                            "completion_tokens": sim.total_generated_tokens,
-                            "total_tokens": sim.total_prompt_tokens + sim.total_generated_tokens,
+                            "prompt_tokens": prompt_tok_count,
+                            "completion_tokens": gen_tok_count,
+                            "total_tokens": prompt_tok_count + gen_tok_count,
                         },
                     },
                 )

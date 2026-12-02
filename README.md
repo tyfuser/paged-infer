@@ -2,18 +2,18 @@
 
 [![CI](https://github.com/tyfuser/paged-infer/actions/workflows/ci.yml/badge.svg)](https://github.com/tyfuser/paged-infer/actions/workflows/ci.yml)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?style=flat-square&logo=cplusplus)](cpp/)
+[![CUDA/HIP](https://img.shields.io/badge/CUDA%20%2F%20HIP-Warp32%20%7C%20Wave64-76B900?style=flat-square)](cuda/)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](python/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
-A from-scratch **C++17 + Python LLM Inference Serving Engine Core** implementing the foundational systems primitives behind modern high-throughput LLM serving frameworks (vLLM / SGLang / Sarathi-Serve):
+A from-scratch **C++17 + ARM NEON + Python LLM Inference Engine** (inspired by `llama2.c` × `nano-vllm`) that runs **real HuggingFace `Qwen2.5-0.5B-Instruct` weights** end-to-end with zero PyTorch runtime dependency, backed by **Paged KV-Cache memory management**, **Automatic Prefix Caching (APC)**, **GQA PagedAttention**, **Q8_0 quantization**, and an **OpenAI-compatible SSE server + Prometheus `/metrics`**.
 
-- **Paged KV-Cache Memory Manager (`KVBlockManager`)**: O(1) physical block allocator, per-sequence `BlockTable`, reference counting, **Copy-on-Write (CoW)** detachment, and **hash-chained Automatic Prefix Caching (APC)** with LRU eviction.
-- **GQA PagedAttention Decode Kernel (`paged_attention_decode`)**: Numerically stable online-softmax decode kernel over non-contiguous physical KV blocks (`[num_blocks, num_kv_heads, block_size, head_dim]`), verified to `< 1e-7` max absolute error against dense attention.
-- **Iteration-Level Scheduler (`IterationScheduler`)**: Supports **Static Batching**, **Continuous Batching**, **Chunked Prefill** (decode-first token budgeting), and **LIFO Preemption (Recompute)** under KV memory pressure.
-- **MoE Top-K Router Diagnostics (`route_moe_tokens`)**: DeepSeek / Qwen-MoE style Top-K softmax gating, capacity-factor drop accounting, load-imbalance ratio, and auxiliary load-balancing loss.
+### Core Capabilities
+- **Real End-to-End C++17 Qwen2.5 Transformer Engine ([`qwen_model.cpp`](cpp/src/qwen_model.cpp))**: `mmap` zero-copy `.pinfer` checkpoint loading (FP32 & group-32 **Q8_0** with **ARM NEON SIMD** + multi-threaded GEMV), RMSNorm, RoPE (`theta=1e6`), SwiGLU MLP, and GQA PagedAttention writing directly into non-contiguous physical KV blocks.
+- **Paged KV-Cache Manager & Automatic Prefix Caching ([`kv_block_manager.cpp`](cpp/src/kv_block_manager.cpp))**: O(1) physical block allocator, per-sequence `BlockTable`, reference counting + Copy-on-Write (CoW), and hash-chained LRU Prefix Caching that **skips prefill forward passes on shared prefix blocks** with exact output equivalence.
 - **Portable CUDA / ROCm-HIP Kernel ([`cuda/paged_attention_kernel.cu`](cuda/paged_attention_kernel.cu))**: Single-source GQA PagedAttention decode kernel with compile-time Warp-32 (CUDA) / Wavefront-64 (ROCm/Hygon DCU HIP) butterfly reductions and bank-conflict-free padded shared memory; see [HIP Wavefront-64 Porting Notes](docs/hip_wavefront64_porting.md).
-- **OpenAI-Compatible SSE Server & Prometheus `/metrics` ([`python/paged_infer/server.py`](python/paged_infer/server.py))**: Zero-dependency streaming `/v1/chat/completions`, `/v1/models`, `/health`, and Prometheus exposition metrics backed by the native C++17 engine.
-- **Zero-Friction C ABI + Python Bindings**: Compiles to a native shared library (`libpaged_infer.so/.dylib`) invoked directly from Python via `ctypes`.
+- **Serving Scheduler & MoE Router ([`scheduler.cpp`](cpp/src/scheduler.cpp), [`moe_router.cpp`](cpp/src/moe_router.cpp))**: Iteration-level Continuous Batching, Chunked Prefill, LIFO Preemption, and DeepSeek/Qwen-MoE Top-K routing diagnostics.
+- **OpenAI-Compatible SSE Server & Prometheus `/metrics` ([`server.py`](python/paged_infer/server.py))**: Streams real Qwen2.5-0.5B tokens over `/v1/chat/completions` and exposes `/metrics`.
 
 ---
 
@@ -21,21 +21,34 @@ A from-scratch **C++17 + Python LLM Inference Serving Engine Core** implementing
 
 ```mermaid
 flowchart LR
-    Req["Incoming Requests"] --> Sched["IterationScheduler\n(Continuous Batching / Chunked Prefill / Preemption)"]
-    Sched <--> KVM["KVBlockManager\n(BlockTable · RefCount · CoW · APC LRU)"]
-    Sched --> Attn["PagedAttention Kernel\n(GQA Online Softmax)"]
-    Sched --> MoE["MoE Top-K Router\n(Dispatch · Capacity · Aux Loss)"]
+    HF["HuggingFace Safetensors\n(Qwen2.5-0.5B-Instruct)"] -->|export_qwen.py| Bin[".pinfer mmap\n(FP32 / Q8_0)"]
+    Bin --> Eng["C++17 QwenPagedEngine\n(ARM NEON GEMV · RMSNorm · RoPE · SwiGLU)"]
+    Eng <--> KVM["KVBlockManager\n(BlockTable · RefCount · CoW · APC LRU)"]
+    Eng --> Attn["GQA PagedAttention\n(C++17 CPU / CUDA-HIP Kernel)"]
     KVM --> Attn
-    Sched --> Py["C ABI -> Python API\n(Metrics & Workload Runner)"]
+    Eng --> Srv["OpenAI SSE Server\n(/v1/chat/completions · /metrics)"]
 ```
 
 ---
 
-## Measured Benchmarks
+## Real Model Benchmarks (`Qwen/Qwen2.5-0.5B-Instruct`)
 
-Reproduced via `make bench` (`Apple Clang 21`, `-std=c++17 -O3`, 64 mixed-length requests with a 256-token shared system prompt, `block_size=16`, `total_kv_blocks=512`):
+Measured end-to-end on Apple Silicon (`Apple Clang 21`, `-std=c++17 -O3`, zero PyTorch runtime) via [`scripts/verify_qwen_parity.py`](scripts/verify_qwen_parity.py) against a pure PyTorch FP32 reference forward pass:
 
-### 1. Serving Policy & Prefix Caching Comparison
+### 1. Real Quantization, PyTorch Parity & Prefix Caching Stopwatch
+
+| Precision | Checkpoint Size | PyTorch Logits CosSim | Top-1 Match | Decode Speed (CPU) | Cold TTFT (56 tok) | Warm APC TTFT (32 cached) | Real TTFT Speedup |
+| :--- | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| **FP32** | 1,884.6 MiB | **1.000000** | Exact (`'P'`) | 18.09 tok/s | 2,647.8 ms | 1,089.0 ms | **2.43x** |
+| **Q8_0 (ARM NEON)** | **530.2 MiB (-71.9%)** | **0.999765** | Exact (`'P'`) | **65.43 tok/s (3.62x)** | **778.1 ms** | **304.3 ms** | **2.56x** |
+
+Sample real output generated by C++17 `QwenPagedEngine` (Q8_0):
+> **Prompt:** `What is PagedAttention?`  
+> **Output:** *"PagedAttention is a type of attention mechanism designed for large-scale language models, such as those used in GPT and T5. It uses a memory layout that allows for efficient memory management..."*
+
+### 2. Serving Scheduler Policy Comparison (`make bench`)
+
+64 mixed-length requests with a 256-token shared system prompt (`block_size=16`, `total_kv_blocks=512`):
 
 | Policy | Throughput (tok/s) | TTFT p50 (ms) | TTFT p95 (ms) | TPOT p95 (ms) | Prefix Hit | Peak KV Util |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -44,34 +57,29 @@ Reproduced via `make bench` (`Apple Clang 21`, `-std=c++17 -O3`, 64 mixed-length
 | Chunked Prefill (No APC) | 1064.23 | 1361.47 | 2797.00 | 15.44 | 0.00% | 86.13% |
 | **Chunked Prefill + Prefix Cache** | **1798.53** | **592.17** | **1274.08** | **8.87** | **68.57%** | **39.26%** |
 
-Key takeaways:
-- **Chunked Prefill + Automatic Prefix Caching** increases decode throughput by **+56.4%** over static batching while cutting **TTFT p95 by 74.5%** (`5004.85 ms -> 1274.08 ms`) and reducing peak KV-cache utilization from **99.80% down to 39.26%**.
-- **GQA PagedAttention Verification** (`Q=32, KV=8, D=128, Block=16, seq_len=2048`): `max_abs_err = 8.20e-08` against dense contiguous attention, `3.77 ms` average single-thread CPU decode latency.
-- **MoE Top-K Routing** (`64 experts, Top-8, 512 tokens, capacity_factor=1.25`): balanced routing yields `1.22x` imbalance with `0` dropped tokens; skewed logits push imbalance to `1.58x` with `864` capacity-dropped assignments.
-
 ---
 
 ## Quick Start
 
 ```bash
-# Build native shared library, C++17 tests, and benchmarks
-make all
+# 1. Build native C++17 engine, tests, and benchmarks
+make all && make test
 
-# Run C++17 unit tests (BlockAllocator/CoW, PagedAttention numerical equivalence, Scheduler, MoE)
-make test
-
-# Run reproducible C++17 benchmarks
-make bench
-
-# Run Python C-ABI integration tests
+# 2. Run Python C-ABI, QwenPagedEngine APC equivalence, and SSE server tests
 PYTHONPATH=python pytest -v
-```
 
-### Docker
+# 3. Export real HuggingFace Qwen2.5-0.5B-Instruct weights to Q8_0 .pinfer
+python scripts/export_qwen.py --model-dir /path/to/Qwen2.5-0.5B-Instruct --out qwen2.5-0.5b-q8_0.pinfer --quant q8_0
 
-```bash
-docker build -t paged-infer .
-docker run --rm paged-infer
+# 4. Verify PyTorch logits parity and real wall-clock Prefix Caching TTFT speedup
+PYTHONPATH=python python scripts/verify_qwen_parity.py \
+  --model-dir /path/to/Qwen2.5-0.5B-Instruct \
+  --pinfer-q8 qwen2.5-0.5b-q8_0.pinfer
+
+# 5. Start the OpenAI-compatible SSE server backed by real Qwen2.5-0.5B
+PAGED_INFER_MODEL=qwen2.5-0.5b-q8_0.pinfer \
+PAGED_INFER_TOKENIZER=/path/to/Qwen2.5-0.5B-Instruct/tokenizer.json \
+PYTHONPATH=python python -m paged_infer.server
 ```
 
 ---
@@ -81,12 +89,15 @@ docker run --rm paged-infer
 ```text
 paged-infer/
 ├── cpp/
-│   ├── include/          # KVBlockManager, PagedAttention, IterationScheduler, MoERouter headers
-│   ├── src/              # C++17 implementations + C ABI (c_api.cpp)
+│   ├── include/          # QwenPagedEngine, KVBlockManager, PagedAttention, Scheduler, MoERouter
+│   ├── src/              # C++17 + ARM NEON SIMD implementations + C ABI (c_api.cpp)
 │   ├── tests/            # Standalone C++17 unit tests (test_core.cpp)
 │   └── benchmarks/       # Reproducible serving, kernel, and MoE benchmarks
-├── python/paged_infer/   # Python ctypes wrapper over libpaged_infer
-├── tests/                # Python integration tests
+├── cuda/                 # Portable CUDA (Warp-32) / ROCm-HIP (Wavefront-64) PagedAttention kernel
+├── docs/                 # CUDA -> HIP Wavefront-64 porting notes
+├── python/paged_infer/   # QwenEngine, zero-dep BPE tokenizer, OpenAI SSE server & Prometheus metrics
+├── scripts/              # Safetensors -> .pinfer Q8_0/FP32 exporter & PyTorch parity verifier
+├── tests/                # Python C-ABI, APC exact-equivalence, and live SSE server tests
 ├── Makefile              # Cross-platform build (macOS / Linux)
 └── Dockerfile            # Containerized build & verification
 ```

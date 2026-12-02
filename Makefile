@@ -1,5 +1,5 @@
 CXX ?= c++
-CXXFLAGS ?= -std=c++17 -O3 -Wall -Wextra -Icpp/include
+CXXFLAGS ?= -std=c++17 -O3 -Wall -Wextra -pthread -Icpp/include
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
@@ -11,7 +11,7 @@ else
 endif
 
 BUILD_DIR := build
-CORE_SRCS := cpp/src/kv_block_manager.cpp cpp/src/paged_attention.cpp cpp/src/scheduler.cpp cpp/src/moe_router.cpp
+CORE_SRCS := cpp/src/kv_block_manager.cpp cpp/src/paged_attention.cpp cpp/src/scheduler.cpp cpp/src/moe_router.cpp cpp/src/qwen_model.cpp
 LIB_TARGET := $(BUILD_DIR)/libpaged_infer.$(SHARED_EXT)
 TEST_TARGET := $(BUILD_DIR)/test_core
 BENCH_TARGET := $(BUILD_DIR)/bench_engine
