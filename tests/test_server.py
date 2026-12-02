@@ -12,6 +12,12 @@ def test_openai_compatible_sse_and_prometheus_metrics():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
+        # 0. Built-in Live Web Console
+        with urlopen(f"http://127.0.0.1:{port}/") as resp:
+            assert resp.status == 200
+            html = resp.read().decode("utf-8")
+            assert "paged-infer" in html and "Stream Completion" in html
+
         # 1. Health check
         with urlopen(f"http://127.0.0.1:{port}/health") as resp:
             assert resp.status == 200
