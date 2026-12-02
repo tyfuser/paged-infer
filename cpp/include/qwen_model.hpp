@@ -121,6 +121,10 @@ private:
     const float* final_norm_ = nullptr;
     MatrixView lm_head_;
 
+    // Persistent worker pool for zero-spawn-overhead parallel GEMV
+    struct ThreadPool;
+    std::unique_ptr<ThreadPool> pool_;
+
     // Real Paged KV Cache: [num_layers][num_blocks * num_kv_heads * block_size * head_dim]
     std::unique_ptr<KVBlockManager> kv_manager_;
     std::vector<std::vector<float>> k_cache_;

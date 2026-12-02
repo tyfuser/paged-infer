@@ -2,11 +2,14 @@
 #include "paged_attention.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -64,6 +67,88 @@ const float* consume_vec(const uint8_t*& ptr, int32_t n) {
 }
 }  // namespace
 
+struct QwenPagedEngine::ThreadPool {
+    explicit ThreadPool(int32_t num_workers) : n_workers(std::max(1, num_workers)) {
+        for (int32_t i = 0; i < n_workers - 1; ++i) {
+            workers.emplace_back([this, i]() { worker_loop(i); });
+        }
+    }
+
+    ~ThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            ++generation;
+        }
+        cv_start.notify_all();
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void run(const std::function<void(int32_t, int32_t)>& fn, int32_t total_rows) {
+        if (n_workers <= 1 || total_rows < 512) {
+            fn(0, total_rows);
+            return;
+        }
+        const int32_t chunk = (total_rows + n_workers - 1) / n_workers;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            current_fn = &fn;
+            current_total = total_rows;
+            current_chunk = chunk;
+            remaining.store(n_workers - 1, std::memory_order_release);
+            ++generation;
+        }
+        cv_start.notify_all();
+
+        // Main thread executes the last slice
+        const int32_t last_s = (n_workers - 1) * chunk;
+        if (last_s < total_rows) {
+            fn(last_s, total_rows);
+        }
+
+        // Wait for worker threads
+        while (remaining.load(std::memory_order_acquire) > 0) {
+            std::this_thread::yield();
+        }
+    }
+
+private:
+    void worker_loop(int32_t idx) {
+        uint64_t seen_gen = 0;
+        while (true) {
+            const std::function<void(int32_t, int32_t)>* fn = nullptr;
+            int32_t rs = 0;
+            int32_t re = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_start.wait(lk, [&]() { return generation != seen_gen; });
+                if (stop) return;
+                seen_gen = generation;
+                fn = current_fn;
+                rs = idx * current_chunk;
+                re = std::min(current_total, rs + current_chunk);
+            }
+            if (rs < re && fn != nullptr) {
+                (*fn)(rs, re);
+            }
+            remaining.fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    int32_t n_workers;
+    std::vector<std::thread> workers;
+    std::mutex mu;
+    std::condition_variable cv_start;
+    uint64_t generation = 0;
+    bool stop = false;
+    const std::function<void(int32_t, int32_t)>* current_fn = nullptr;
+    int32_t current_total = 0;
+    int32_t current_chunk = 0;
+    std::atomic<int32_t> remaining{0};
+};
+
 QwenPagedEngine::QwenPagedEngine(
     const std::string& model_path,
     int32_t num_kv_blocks,
@@ -108,6 +193,7 @@ QwenPagedEngine::QwenPagedEngine(
 
     const int32_t hw = static_cast<int32_t>(std::thread::hardware_concurrency());
     num_threads_ = (num_threads > 0) ? num_threads : std::max(1, std::min(8, hw));
+    pool_ = std::make_unique<ThreadPool>(num_threads_);
 
     const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mmap_ptr_) + sizeof(PinferHeader);
     const int32_t q_dim = cfg_.num_q_heads * cfg_.head_dim;
@@ -193,9 +279,8 @@ void QwenPagedEngine::matvec(
     const float* bias) const {
     const int32_t rows = w.rows;
     const int32_t cols = w.cols;
-    const int32_t workers = (rows >= 512 && num_threads_ > 1) ? num_threads_ : 1;
 
-    auto worker_fn = [&](int32_t r_start, int32_t r_end) {
+    std::function<void(int32_t, int32_t)> worker_fn = [&](int32_t r_start, int32_t r_end) {
         if (w.quant_type == 0) {
             for (int32_t r = r_start; r < r_end; ++r) {
                 const float* wr = w.fp32_data + static_cast<size_t>(r) * cols;
@@ -240,28 +325,7 @@ void QwenPagedEngine::matvec(
         }
     };
 
-    if (workers == 1) {
-        worker_fn(0, rows);
-        return;
-    }
-
-    std::vector<std::thread> threads;
-    threads.reserve(workers - 1);
-    const int32_t chunk = (rows + workers - 1) / workers;
-    for (int32_t t = 0; t < workers - 1; ++t) {
-        const int32_t rs = t * chunk;
-        const int32_t re = std::min(rows, rs + chunk);
-        if (rs < re) {
-            threads.emplace_back(worker_fn, rs, re);
-        }
-    }
-    const int32_t last_s = (workers - 1) * chunk;
-    if (last_s < rows) {
-        worker_fn(last_s, rows);
-    }
-    for (auto& th : threads) {
-        th.join();
-    }
+    pool_->run(worker_fn, rows);
 }
 
 void QwenPagedEngine::rms_norm(const float* x, const float* weight, float* out, int32_t n) const {
