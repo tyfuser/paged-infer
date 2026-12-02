@@ -26,17 +26,26 @@ def write_matrix(f, tensor: torch.Tensor, quant: str) -> None:
         f.write(arr.tobytes())
         return
 
-    # Q8_0 symmetric per-group-32 quantization along last dimension
     rows, cols = arr.shape
     if cols % GROUP_SIZE != 0:
         raise ValueError(f"cols ({cols}) must be divisible by GROUP_SIZE ({GROUP_SIZE})")
     grouped = arr.reshape(rows, cols // GROUP_SIZE, GROUP_SIZE)
     max_abs = np.max(np.abs(grouped), axis=-1)
-    scales = np.where(max_abs > 0.0, max_abs / 127.0, 1.0).astype(np.float32)
-    q = np.clip(np.rint(grouped / scales[..., None]), -127, 127).astype(np.int8)
-    # Layout per matrix: scales [rows, cols/32] (float32) followed by q [rows, cols] (int8)
+
+    if quant == "q8_0":
+        scales = np.where(max_abs > 0.0, max_abs / 127.0, 1.0).astype(np.float32)
+        q = np.clip(np.rint(grouped / scales[..., None]), -127, 127).astype(np.int8)
+        f.write(scales.tobytes())
+        f.write(q.tobytes())
+        return
+
+    # Q4_0 symmetric per-group-32 4-bit quantization: pack two offset-8 nibbles [0..15] per uint8
+    scales = np.where(max_abs > 0.0, max_abs / 7.0, 1.0).astype(np.float32)
+    q = np.clip(np.rint(grouped / scales[..., None]), -8, 7).astype(np.int16) + 8
+    q_flat = q.reshape(rows, cols // 2, 2).astype(np.uint8)
+    packed = (q_flat[..., 0] & 0x0F) | ((q_flat[..., 1] & 0x0F) << 4)
     f.write(scales.tobytes())
-    f.write(q.tobytes())
+    f.write(packed.tobytes())
 
 
 def write_vec_fp32(f, tensor: torch.Tensor) -> None:
@@ -59,7 +68,7 @@ def export_model(model_dir: Path, out_path: Path, quant: str) -> None:
     tie_emb = 1 if cfg.get("tie_word_embeddings", True) else 0
     rms_eps = float(cfg.get("rms_norm_eps", 1e-6))
     rope_theta = float(cfg.get("rope_theta", 1000000.0))
-    quant_id = 0 if quant == "fp32" else 1
+    quant_id = {"fp32": 0, "q8_0": 1, "q4_0": 2}[quant]
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with safe_open(model_dir / "model.safetensors", framework="pt") as sf, open(out_path, "wb") as f:
@@ -114,7 +123,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--quant", choices=["fp32", "q8_0"], default="q8_0")
+    parser.add_argument("--quant", choices=["fp32", "q8_0", "q4_0"], default="q8_0")
     args = parser.parse_args()
     export_model(args.model_dir, args.out, args.quant)
 

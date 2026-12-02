@@ -50,12 +50,18 @@ MatrixView consume_matrix(const uint8_t*& ptr, int32_t rows, int32_t cols, int32
     if (quant_type == 0) {
         mv.fp32_data = reinterpret_cast<const float*>(ptr);
         ptr += static_cast<size_t>(rows) * cols * sizeof(float);
-    } else {
+    } else if (quant_type == 1) {
         const size_t num_groups = static_cast<size_t>(rows) * (cols / kQ8GroupSize);
         mv.q8_scales = reinterpret_cast<const float*>(ptr);
         ptr += num_groups * sizeof(float);
         mv.q8_data = reinterpret_cast<const int8_t*>(ptr);
         ptr += static_cast<size_t>(rows) * cols * sizeof(int8_t);
+    } else {
+        const size_t num_groups = static_cast<size_t>(rows) * (cols / kQ8GroupSize);
+        mv.q8_scales = reinterpret_cast<const float*>(ptr);
+        ptr += num_groups * sizeof(float);
+        mv.q4_data = reinterpret_cast<const uint8_t*>(ptr);
+        ptr += static_cast<size_t>(rows) * (cols / 2) * sizeof(uint8_t);
     }
     return mv;
 }
@@ -257,7 +263,7 @@ void QwenPagedEngine::embed_lookup(int32_t token_id, float* out) const {
     if (embed_tokens_.quant_type == 0) {
         const float* row = embed_tokens_.fp32_data + static_cast<size_t>(token_id) * cols;
         std::memcpy(out, row, static_cast<size_t>(cols) * sizeof(float));
-    } else {
+    } else if (embed_tokens_.quant_type == 1) {
         const int32_t groups_per_row = cols / kQ8GroupSize;
         const float* scales =
             embed_tokens_.q8_scales + static_cast<size_t>(token_id) * groups_per_row;
@@ -267,6 +273,21 @@ void QwenPagedEngine::embed_lookup(int32_t token_id, float* out) const {
             const int32_t base = g * kQ8GroupSize;
             for (int32_t i = 0; i < kQ8GroupSize; ++i) {
                 out[base + i] = static_cast<float>(qrow[base + i]) * s;
+            }
+        }
+    } else {
+        const int32_t groups_per_row = cols / kQ8GroupSize;
+        const float* scales =
+            embed_tokens_.q8_scales + static_cast<size_t>(token_id) * groups_per_row;
+        const uint8_t* qrow = embed_tokens_.q4_data + static_cast<size_t>(token_id) * (cols / 2);
+        for (int32_t g = 0; g < groups_per_row; ++g) {
+            const float s = scales[g];
+            const int32_t base = g * kQ8GroupSize;
+            const int32_t bbase = base / 2;
+            for (int32_t i = 0; i < kQ8GroupSize / 2; ++i) {
+                const uint8_t byte = qrow[bbase + i];
+                out[base + 2 * i] = static_cast<float>(static_cast<int32_t>(byte & 0x0F) - 8) * s;
+                out[base + 2 * i + 1] = static_cast<float>(static_cast<int32_t>(byte >> 4) - 8) * s;
             }
         }
     }
@@ -290,7 +311,7 @@ void QwenPagedEngine::matvec(
                 }
                 y[r] = acc;
             }
-        } else {
+        } else if (w.quant_type == 1) {
             const int32_t groups = cols / kQ8GroupSize;
             for (int32_t r = r_start; r < r_end; ++r) {
                 const float* sc = w.q8_scales + static_cast<size_t>(r) * groups;
@@ -316,6 +337,60 @@ void QwenPagedEngine::matvec(
                     float gsum = 0.0f;
                     for (int32_t i = 0; i < kQ8GroupSize; ++i) {
                         gsum += static_cast<float>(qr[base + i]) * x[base + i];
+                    }
+#endif
+                    acc += gsum * sc[g];
+                }
+                y[r] = acc;
+            }
+        } else {
+            // Q4_0 4-bit symmetric group-32 GEMV
+            const int32_t groups = cols / kQ8GroupSize;
+            const int32_t half_cols = cols / 2;
+            for (int32_t r = r_start; r < r_end; ++r) {
+                const float* sc = w.q8_scales + static_cast<size_t>(r) * groups;
+                const uint8_t* qr = w.q4_data + static_cast<size_t>(r) * half_cols;
+                float acc = bias ? bias[r] : 0.0f;
+                for (int32_t g = 0; g < groups; ++g) {
+                    const int32_t base = g * kQ8GroupSize;
+                    const int32_t bbase = base / 2;
+#if defined(__ARM_NEON)
+                    const uint8x16_t packed = vld1q_u8(qr + bbase);
+                    const uint8x16_t lo_u8 = vandq_u8(packed, vdupq_n_u8(0x0F));
+                    const uint8x16_t hi_u8 = vshrq_n_u8(packed, 4);
+                    const int8x16_t lo_s8 = vsubq_s8(vreinterpretq_s8_u8(lo_u8), vdupq_n_s8(8));
+                    const int8x16_t hi_s8 = vsubq_s8(vreinterpretq_s8_u8(hi_u8), vdupq_n_s8(8));
+                    // Zip low/high nibbles back to interleaved order [lo0, hi0, lo1, hi1, ...]
+                    const int8x16x2_t zipped = vzipq_s8(lo_s8, hi_s8);
+                    const int8x16_t w0 = zipped.val[0];
+                    const int8x16_t w1 = zipped.val[1];
+
+                    float32x4_t vsum0 = vdupq_n_f32(0.0f);
+                    float32x4_t vsum1 = vdupq_n_f32(0.0f);
+
+                    int16x8_t q16 = vmovl_s8(vget_low_s8(w0));
+                    vsum0 = vfmaq_f32(vsum0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16))), vld1q_f32(x + base));
+                    vsum1 = vfmaq_f32(vsum1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16))), vld1q_f32(x + base + 4));
+
+                    q16 = vmovl_s8(vget_high_s8(w0));
+                    vsum0 = vfmaq_f32(vsum0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16))), vld1q_f32(x + base + 8));
+                    vsum1 = vfmaq_f32(vsum1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16))), vld1q_f32(x + base + 12));
+
+                    q16 = vmovl_s8(vget_low_s8(w1));
+                    vsum0 = vfmaq_f32(vsum0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16))), vld1q_f32(x + base + 16));
+                    vsum1 = vfmaq_f32(vsum1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16))), vld1q_f32(x + base + 20));
+
+                    q16 = vmovl_s8(vget_high_s8(w1));
+                    vsum0 = vfmaq_f32(vsum0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16))), vld1q_f32(x + base + 24));
+                    vsum1 = vfmaq_f32(vsum1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16))), vld1q_f32(x + base + 28));
+
+                    const float gsum = vaddvq_f32(vaddq_f32(vsum0, vsum1));
+#else
+                    float gsum = 0.0f;
+                    for (int32_t i = 0; i < kQ8GroupSize / 2; ++i) {
+                        const uint8_t byte = qr[bbase + i];
+                        gsum += static_cast<float>(static_cast<int32_t>(byte & 0x0F) - 8) * x[base + 2 * i];
+                        gsum += static_cast<float>(static_cast<int32_t>(byte >> 4) - 8) * x[base + 2 * i + 1];
                     }
 #endif
                     acc += gsum * sc[g];

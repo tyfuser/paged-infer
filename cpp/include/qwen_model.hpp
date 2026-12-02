@@ -27,10 +27,11 @@ struct QwenConfig {
 struct MatrixView {
     int32_t rows = 0;
     int32_t cols = 0;
-    int32_t quant_type = 0;
+    int32_t quant_type = 0;  // 0 = FP32, 1 = Q8_0, 2 = Q4_0
     const float* fp32_data = nullptr;
     const float* q8_scales = nullptr;
     const int8_t* q8_data = nullptr;
+    const uint8_t* q4_data = nullptr;
 };
 
 struct QwenLayerWeights {
