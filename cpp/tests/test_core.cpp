@@ -3,6 +3,7 @@
 #include "paged_attention.hpp"
 #include "scheduler.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <numeric>
