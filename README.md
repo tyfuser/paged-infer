@@ -73,6 +73,12 @@ Measured on **`NVIDIA A800-SXM4-80GB` (SM 8.0, `nvcc 12.6`, `-O3 -arch=sm_80`)**
   - `Batch=1, Seq=2048 (splits=8)`: **`58.4 us`** (**31.0x** faster than v1 `1,810.3 us`, **3.73x** faster than v2 `217.7 us`)
   - `Batch=1, Seq=8192 (splits=16)`: **`203.0 us`**
 
+#### v4 Strict Cold-L2 GQA-Grouped FP16 Kernel ([`cuda/bench_a800_rigorous.cu`](cuda/bench_a800_rigorous.cu))
+- Eliminates 4× redundant GQA KV reads by launching `grid = (batch, num_kv_heads)` (each CTA loads each physical KV block once and serves all `G = 4` Q heads simultaneously).
+- Benchmarked with **non-zero random FP16 tensors**, **shuffled non-contiguous `block_table`**, and a **96 MiB L2 cache flush before every timed iteration** (`max_abs_err = 2.101e-05` vs CPU FP32):
+  - `Batch=32, Seq=4096`: **`1,360.6 us`** (**1.73x** faster than Q-per-CTA v3 even under cold L2)
+  - `Batch=64, Seq=4096`: **`1,522.1 us`** (**3.18x** faster than Q-per-CTA v3), **`706.1 GB/s`** strict cold-L2 HBM2e bandwidth (`34.6%` of A800 2,039 GB/s peak)
+
 ### 2. Real `Qwen2.5-0.5B-Instruct` End-to-End Inference, PyTorch Parity & Prefix Caching (Apple Silicon CPU)
 
 Measured end-to-end on Apple Silicon (`Apple Clang 21`, `-std=c++17 -O3`, zero PyTorch runtime) via [`scripts/verify_qwen_parity.py`](scripts/verify_qwen_parity.py) against a pure PyTorch FP32 reference forward pass:
