@@ -51,11 +51,16 @@ def test_openai_compatible_sse_and_prometheus_metrics():
             assert "data: [DONE]" in sse_text
             assert "paged-infer" in sse_text
 
-        # 3. Prometheus metrics reflect the served request
+        # 3. Prometheus metrics reflect the served request and match kvtop contract
         with urlopen(f"http://127.0.0.1:{port}/metrics") as resp:
             assert resp.status == 200
             prom = resp.read().decode("utf-8")
             assert "paged_infer_requests_total 1" in prom
+            assert "paged_infer_requests_running 0" in prom
+            assert "paged_infer_requests_waiting 0" in prom
+            assert "paged_infer_preemptions_total " in prom
+            assert "paged_infer_kv_cache_utilization " in prom
+            assert "paged_infer_prefix_cache_hit_ratio " in prom
             assert "paged_infer_tokens_generated_total 24" in prom
     finally:
         server.shutdown()
@@ -111,6 +116,27 @@ def test_native_qwen_server_mode_and_sse_streaming(tmp_path):
             sse_text = resp.read().decode("utf-8")
             assert "chat.completion.chunk" in sse_text
             assert "data: [DONE]" in sse_text
+
+        # Second request reuses cached system-prompt prefix blocks
+        with urlopen(req) as resp:
+            assert resp.status == 200
+            assert "data: [DONE]" in resp.read().decode("utf-8")
+
+        # Prometheus /metrics must report real kv_manager utilization & prefix hit ratio (not hardcoded 0.0)
+        with urlopen(f"http://127.0.0.1:{port}/metrics") as resp:
+            assert resp.status == 200
+            prom = resp.read().decode("utf-8")
+            metrics_map = {}
+            for line in prom.splitlines():
+                if line and not line.startswith("#"):
+                    k, v = line.split(" ", 1)
+                    metrics_map[k] = float(v)
+            assert metrics_map["paged_infer_requests_total"] == 2.0
+            assert metrics_map["paged_infer_requests_running"] == 0.0
+            assert metrics_map["paged_infer_requests_waiting"] == 0.0
+            assert metrics_map["paged_infer_preemptions_total"] == 0.0
+            assert 0.0 < metrics_map["paged_infer_kv_cache_utilization"] <= 1.0
+            assert 0.0 < metrics_map["paged_infer_prefix_cache_hit_ratio"] <= 1.0
     finally:
         server.shutdown()
         server.server_close()

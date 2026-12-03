@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <stdexcept>
 
@@ -24,8 +25,11 @@ void paged_attention_decode(
 
     const int32_t group_size = cfg.num_q_heads / cfg.num_kv_heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
-    const int32_t block_stride = cfg.num_kv_heads * cfg.block_size * cfg.head_dim;
-    const int32_t kv_head_stride = cfg.block_size * cfg.head_dim;
+    const size_t block_stride =
+        static_cast<size_t>(cfg.num_kv_heads) * static_cast<size_t>(cfg.block_size) *
+        static_cast<size_t>(cfg.head_dim);
+    const size_t kv_head_stride =
+        static_cast<size_t>(cfg.block_size) * static_cast<size_t>(cfg.head_dim);
 
     constexpr int32_t kStackAccMax = 256;
     float stack_acc[kStackAccMax];

@@ -172,6 +172,32 @@ int32_t pi_qwen_vocab_size(void* handle) {
     return static_cast<paged_infer::QwenPagedEngine*>(handle)->config().vocab_size;
 }
 
+CKVStats pi_qwen_kv_stats(void* handle) {
+    if (!handle) {
+        return CKVStats{0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0};
+    }
+    const auto* engine = static_cast<const paged_infer::QwenPagedEngine*>(handle);
+    const paged_infer::MemoryStats s = engine->kv_manager().stats();
+    const double occupied_util =
+        s.total_blocks > 0
+            ? static_cast<double>(s.active_blocks + s.cached_free_blocks) /
+                  static_cast<double>(s.total_blocks)
+            : 0.0;
+    return CKVStats{
+        s.total_blocks,
+        s.active_blocks,
+        s.cached_free_blocks,
+        s.free_blocks,
+        s.prefix_cache_hits,
+        s.prefix_cache_misses,
+        s.cow_copies,
+        s.evictions,
+        occupied_util,
+        engine->peak_kv_utilization(),
+        s.prefix_hit_rate(),
+    };
+}
+
 void pi_qwen_prefill_logits(
     void* handle,
     const int32_t* prompt_tokens,

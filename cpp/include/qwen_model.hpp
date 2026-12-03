@@ -81,6 +81,13 @@ public:
     const QwenConfig& config() const noexcept { return cfg_; }
     const KVBlockManager& kv_manager() const noexcept { return *kv_manager_; }
     KVBlockManager& kv_manager_mut() noexcept { return *kv_manager_; }
+    double peak_kv_utilization() const noexcept { return peak_kv_utilization_; }
+
+    /**
+     * Copy K/V cache slices for slots `[0..num_slots-1]` from `src_block` to `dst_block`
+     * across all layers and KV heads (used during Copy-on-Write block detach).
+     */
+    void copy_kv_block_prefix(int32_t src_block, int32_t dst_block, int32_t num_slots);
 
     /**
      * Run a single forward step for `token_id` at `pos`, writing K/V into `block_table`
@@ -109,15 +116,31 @@ private:
     void rms_norm(const float* x, const float* weight, float* out, int32_t n) const;
     void apply_rope(float* vec, int32_t num_heads, int32_t pos) const;
 
+    // Move-only RAII wrapper for mmap-backed checkpoint file
+    struct MappedFile {
+        int fd = -1;
+        void* ptr = nullptr;
+        size_t size = 0;
+
+        MappedFile() = default;
+        explicit MappedFile(const std::string& path);
+        ~MappedFile();
+
+        MappedFile(const MappedFile&) = delete;
+        MappedFile& operator=(const MappedFile&) = delete;
+        MappedFile(MappedFile&& other) noexcept;
+        MappedFile& operator=(MappedFile&& other) noexcept;
+
+        void reset() noexcept;
+        const uint8_t* bytes() const noexcept { return static_cast<const uint8_t*>(ptr); }
+    };
+
     QwenConfig cfg_;
     int32_t num_threads_ = 4;
 
-    // mmap backing
-    int fd_ = -1;
-    void* mmap_ptr_ = nullptr;
-    size_t mmap_size_ = 0;
+    MappedFile mapped_file_;
 
-    // Weight views into mmap_ptr_
+    // Weight views into mapped_file_
     MatrixView embed_tokens_;
     std::vector<QwenLayerWeights> layers_;
     const float* final_norm_ = nullptr;
@@ -136,6 +159,7 @@ private:
     std::unique_ptr<KVBlockManager> kv_manager_;
     std::vector<std::vector<float>> k_cache_;
     std::vector<std::vector<float>> v_cache_;
+    double peak_kv_utilization_ = 0.0;
 
     // Reusable activation scratchpads
     std::vector<float> x_;

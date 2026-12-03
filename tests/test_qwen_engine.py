@@ -133,3 +133,81 @@ def test_qwen_paged_engine_c_abi_streaming_callback(tmp_path: Path):
     assert res.token_ids == ref.token_ids
     assert streamed_ids == ref.token_ids
     assert "".join(streamed_chunks) == res.text
+
+
+def test_qwen_paged_engine_exact_block_aligned_cow_equivalence(tmp_path: Path):
+    """Exact block_size-aligned prefix sharing + divergence at pos == block_size must match non-APC reference."""
+    model_path, tok_path = _write_synthetic_qwen(tmp_path, quant="q8_0")
+    block_size = 16
+    aligned_prefix = list(range(1, block_size + 1))  # exact 16-token boundary
+    diverged_a = aligned_prefix + [42]
+    diverged_b = aligned_prefix + [77]
+
+    eng_ref = QwenEngine(model_path, tok_path, block_size=block_size, enable_prefix_cache=False, num_threads=2)
+    ref_exact = eng_ref.generate_tokens(aligned_prefix, max_new_tokens=8)
+    ref_div_a = eng_ref.generate_tokens(diverged_a, max_new_tokens=8)
+    ref_div_b = eng_ref.generate_tokens(diverged_b, max_new_tokens=8)
+
+    eng_apc = QwenEngine(model_path, tok_path, block_size=block_size, enable_prefix_cache=True, num_threads=2)
+    # 1. Populate exact block-aligned prefix in APC cache
+    cold_exact = eng_apc.generate_tokens(aligned_prefix, max_new_tokens=8)
+    assert cold_exact.token_ids == ref_exact.token_ids
+
+    # 2. Re-run exact block-aligned prompt (hits cached full block at pos = block_size - 1)
+    warm_exact = eng_apc.generate_tokens(aligned_prefix, max_new_tokens=8)
+    assert warm_exact.cached_prefix_tokens == block_size - 1
+    assert warm_exact.token_ids == ref_exact.token_ids
+
+    # 3. Diverge immediately at pos = block_size for two distinct prompts
+    warm_div_a = eng_apc.generate_tokens(diverged_a, max_new_tokens=8)
+    warm_div_b = eng_apc.generate_tokens(diverged_b, max_new_tokens=8)
+    assert warm_div_a.cached_prefix_tokens == block_size
+    assert warm_div_b.cached_prefix_tokens == block_size
+    assert warm_div_a.token_ids == ref_div_a.token_ids
+    assert warm_div_b.token_ids == ref_div_b.token_ids
+
+    kv_st = eng_apc.stats()
+    assert kv_st.total_blocks > 0
+    assert kv_st.prefix_cache_hits >= 3
+    assert 0.0 < kv_st.utilization <= 1.0
+    assert 0.0 < kv_st.peak_utilization <= 1.0
+
+
+def test_simple_qwen_tokenizer_regex_pretokenization(tmp_path: Path):
+    from paged_infer.qwen import SimpleQwenTokenizer, _QWEN_PRETOKENIZE_RE, _bytes_to_unicode
+
+    b2u = _bytes_to_unicode()
+    vocab = {ch: i for i, ch in enumerate(b2u.values())}
+    tok_path = tmp_path / "byte_tok.json"
+    tok_path.write_text(
+        json.dumps({"model": {"vocab": vocab, "merges": []}, "added_tokens": []}),
+        encoding="utf-8",
+    )
+    tok = SimpleQwenTokenizer(tok_path)
+
+    # Verify regex splits contractions, single digits, code identifiers, and punctuation cleanly
+    assert _QWEN_PRETOKENIZE_RE.findall("don't") == ["don", "'t"]
+    assert _QWEN_PRETOKENIZE_RE.findall("x = 123 + 45") == ["x", " =", " ", "1", "2", "3", " +", " ", "4", "5"]
+    assert _QWEN_PRETOKENIZE_RE.findall("def foo_bar(x): return x + 42") == [
+        "def",
+        " foo",
+        "_bar",
+        "(x",
+        "):",
+        " return",
+        " x",
+        " +",
+        " ",
+        "4",
+        "2",
+    ]
+
+    # Verify lossless round-trip encode -> decode across code, math, contractions, and Unicode
+    for sample in [
+        "I'm testing don't/they've contractions!",
+        "def fib(n):\n    return 1 if n <= 1 else fib(n - 1) + fib(n - 2)\n",
+        "3.14159 * (2 + 42) == 138.23",
+    ]:
+        ids = tok.encode(sample)
+        assert len(ids) > 0
+        assert tok.decode(ids) == sample

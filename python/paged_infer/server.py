@@ -20,20 +20,49 @@ class MetricsState:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.requests_total = 0
+        self.requests_running = 0
+        self.requests_waiting = 0
+        self.preemptions_total = 0
         self.tokens_generated_total = 0
         self.last_throughput_tok_s = 0.0
         self.last_ttft_p95_ms = 0.0
         self.last_kv_util = 0.0
         self.last_prefix_hit_rate = 0.0
 
-    def record(self, generated_tokens: int, throughput: float, ttft_p95: float, kv_util: float, hit_rate: float) -> None:
+    def enter_waiting(self) -> None:
+        with self._lock:
+            self.requests_waiting += 1
+
+    def start_running(self) -> None:
+        with self._lock:
+            self.requests_waiting = max(0, self.requests_waiting - 1)
+            self.requests_running += 1
+
+    def finish_running(self) -> None:
+        with self._lock:
+            self.requests_running = max(0, self.requests_running - 1)
+
+    def cancel_waiting(self) -> None:
+        with self._lock:
+            self.requests_waiting = max(0, self.requests_waiting - 1)
+
+    def record(
+        self,
+        generated_tokens: int,
+        throughput: float,
+        ttft_p95: float,
+        kv_util: float,
+        hit_rate: float,
+        preemptions: int = 0,
+    ) -> None:
         with self._lock:
             self.requests_total += 1
             self.tokens_generated_total += generated_tokens
+            self.preemptions_total += max(0, int(preemptions))
             self.last_throughput_tok_s = throughput
             self.last_ttft_p95_ms = ttft_p95
-            self.last_kv_util = kv_util
-            self.last_prefix_hit_rate = hit_rate
+            self.last_kv_util = min(1.0, max(0.0, float(kv_util)))
+            self.last_prefix_hit_rate = min(1.0, max(0.0, float(hit_rate)))
 
     def render_prometheus(self) -> str:
         with self._lock:
@@ -42,6 +71,15 @@ class MetricsState:
                     "# HELP paged_infer_requests_total Total chat completion requests served.",
                     "# TYPE paged_infer_requests_total counter",
                     f"paged_infer_requests_total {self.requests_total}",
+                    "# HELP paged_infer_requests_running Number of chat completion requests currently executing.",
+                    "# TYPE paged_infer_requests_running gauge",
+                    f"paged_infer_requests_running {self.requests_running}",
+                    "# HELP paged_infer_requests_waiting Number of chat completion requests waiting for execution.",
+                    "# TYPE paged_infer_requests_waiting gauge",
+                    f"paged_infer_requests_waiting {self.requests_waiting}",
+                    "# HELP paged_infer_preemptions_total Total KV-cache sequence preemptions.",
+                    "# TYPE paged_infer_preemptions_total counter",
+                    f"paged_infer_preemptions_total {self.preemptions_total}",
                     "# HELP paged_infer_tokens_generated_total Total tokens generated.",
                     "# TYPE paged_infer_tokens_generated_total counter",
                     f"paged_infer_tokens_generated_total {self.tokens_generated_total}",
@@ -51,10 +89,10 @@ class MetricsState:
                     "# HELP paged_infer_ttft_p95_ms Latest p95 time-to-first-token in milliseconds.",
                     "# TYPE paged_infer_ttft_p95_ms gauge",
                     f"paged_infer_ttft_p95_ms {self.last_ttft_p95_ms:.2f}",
-                    "# HELP paged_infer_kv_utilization_ratio Latest peak KV-cache utilization ratio.",
-                    "# TYPE paged_infer_kv_utilization_ratio gauge",
-                    f"paged_infer_kv_utilization_ratio {self.last_kv_util:.4f}",
-                    "# HELP paged_infer_prefix_cache_hit_ratio Latest automatic prefix cache hit ratio.",
+                    "# HELP paged_infer_kv_cache_utilization Latest KV-cache block utilization ratio (0.0..1.0).",
+                    "# TYPE paged_infer_kv_cache_utilization gauge",
+                    f"paged_infer_kv_cache_utilization {self.last_kv_util:.4f}",
+                    "# HELP paged_infer_prefix_cache_hit_ratio Latest automatic prefix cache hit ratio (0.0..1.0).",
                     "# TYPE paged_infer_prefix_cache_hit_ratio gauge",
                     f"paged_infer_prefix_cache_hit_ratio {self.last_prefix_hit_rate:.4f}",
                     "",
@@ -172,30 +210,62 @@ def create_server(
                         self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
                         self.wfile.flush()
 
-                    with engine_lock:
-                        gen = qwen_engine.chat_stream(
-                            sys_msg, usr_msg, max_new_tokens=max_tokens, on_token=_emit_token
-                        )
-                    hit_ratio = gen.cached_prefix_tokens / max(gen.prompt_tokens, 1)
+                    metrics.enter_waiting()
+                    running = False
+                    try:
+                        with engine_lock:
+                            metrics.start_running()
+                            running = True
+                            gen = qwen_engine.chat_stream(
+                                sys_msg, usr_msg, max_new_tokens=max_tokens, on_token=_emit_token
+                            )
+                            kv_stats = qwen_engine.stats()
+                    finally:
+                        if running:
+                            metrics.finish_running()
+                        else:
+                            metrics.cancel_waiting()
+                    kv_util = max(kv_stats.utilization, kv_stats.peak_utilization)
+                    hit_ratio = (
+                        kv_stats.prefix_hit_rate
+                        if (kv_stats.prefix_cache_hits + kv_stats.prefix_cache_misses) > 0
+                        else (gen.cached_prefix_tokens / max(gen.prompt_tokens, 1))
+                    )
                     metrics.record(
                         generated_tokens=len(gen.token_ids),
                         throughput=gen.decode_tok_per_s,
                         ttft_p95=gen.ttft_ms,
-                        kv_util=0.0,
+                        kv_util=kv_util,
                         hit_rate=hit_ratio,
                     )
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                     return
 
-                with engine_lock:
-                    gen = qwen_engine.chat(sys_msg, usr_msg, max_new_tokens=max_tokens)
-                hit_ratio = gen.cached_prefix_tokens / max(gen.prompt_tokens, 1)
+                metrics.enter_waiting()
+                running = False
+                try:
+                    with engine_lock:
+                        metrics.start_running()
+                        running = True
+                        gen = qwen_engine.chat(sys_msg, usr_msg, max_new_tokens=max_tokens)
+                        kv_stats = qwen_engine.stats()
+                finally:
+                    if running:
+                        metrics.finish_running()
+                    else:
+                        metrics.cancel_waiting()
+                kv_util = max(kv_stats.utilization, kv_stats.peak_utilization)
+                hit_ratio = (
+                    kv_stats.prefix_hit_rate
+                    if (kv_stats.prefix_cache_hits + kv_stats.prefix_cache_misses) > 0
+                    else (gen.cached_prefix_tokens / max(gen.prompt_tokens, 1))
+                )
                 metrics.record(
                     generated_tokens=len(gen.token_ids),
                     throughput=gen.decode_tok_per_s,
                     ttft_p95=gen.ttft_ms,
-                    kv_util=0.0,
+                    kv_util=kv_util,
                     hit_rate=hit_ratio,
                 )
                 self._send_json(
@@ -223,17 +293,23 @@ def create_server(
 
             prompt_text = " ".join(m.get("content", "") for m in messages)
             prompt_len = max(16, len(prompt_text.split()) * 2)
-            sim = run_simulation(
-                [SimulationRequest(0.0, prompt_len, max_tokens, shared_prefix_len=min(16, prompt_len))],
-                policy=Policy.CHUNKED_PREFILL,
-                enable_prefix_cache=True,
-            )
+            metrics.enter_waiting()
+            metrics.start_running()
+            try:
+                sim = run_simulation(
+                    [SimulationRequest(0.0, prompt_len, max_tokens, shared_prefix_len=min(16, prompt_len))],
+                    policy=Policy.CHUNKED_PREFILL,
+                    enable_prefix_cache=True,
+                )
+            finally:
+                metrics.finish_running()
             metrics.record(
                 generated_tokens=sim.total_generated_tokens,
                 throughput=sim.throughput_tok_per_s,
                 ttft_p95=sim.ttft_p95_ms,
                 kv_util=sim.peak_kv_utilization,
                 hit_rate=sim.prefix_cache_hit_rate,
+                preemptions=sim.total_preemptions,
             )
             tokens = [
                 "[paged-infer] ",

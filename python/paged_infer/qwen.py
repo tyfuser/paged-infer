@@ -5,11 +5,25 @@ import ctypes
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .engine import _load_library
 
 _TOKEN_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_int32, ctypes.c_void_p)
+
+# Qwen2 / cl100k-style regex pre-tokenizer (stdlib `re`, zero external dependencies):
+# splits contractions, optional non-alnum prefix + Unicode letters, single digits,
+# punctuation/symbol runs, and whitespace/newline boundaries cleanly.
+_QWEN_PRETOKENIZE_RE = re.compile(
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+    r"|(?:[^\r\n\w]|_)?[^\W\d_]+"
+    r"|\d"
+    r"| ?(?:[^\s\w]|_)+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
 
 
 @dataclass(frozen=True)
@@ -23,6 +37,21 @@ class GenerationMetrics:
     decode_tok_per_s: float
 
 
+@dataclass(frozen=True)
+class KVStats:
+    total_blocks: int
+    active_blocks: int
+    cached_free_blocks: int
+    free_blocks: int
+    prefix_cache_hits: int
+    prefix_cache_misses: int
+    cow_copies: int
+    evictions: int
+    utilization: float
+    peak_utilization: float
+    prefix_hit_rate: float
+
+
 class _CGenStats(ctypes.Structure):
     _fields_ = [
         ("num_generated", ctypes.c_int32),
@@ -31,6 +60,22 @@ class _CGenStats(ctypes.Structure):
         ("ttft_ms", ctypes.c_double),
         ("total_ms", ctypes.c_double),
         ("decode_tok_per_s", ctypes.c_double),
+    ]
+
+
+class _CKVStats(ctypes.Structure):
+    _fields_ = [
+        ("total_blocks", ctypes.c_int32),
+        ("active_blocks", ctypes.c_int32),
+        ("cached_free_blocks", ctypes.c_int32),
+        ("free_blocks", ctypes.c_int32),
+        ("prefix_cache_hits", ctypes.c_uint64),
+        ("prefix_cache_misses", ctypes.c_uint64),
+        ("cow_copies", ctypes.c_uint64),
+        ("evictions", ctypes.c_uint64),
+        ("utilization", ctypes.c_double),
+        ("peak_utilization", ctypes.c_double),
+        ("prefix_hit_rate", ctypes.c_double),
     ]
 
 
@@ -124,17 +169,7 @@ class SimpleQwenTokenizer:
     def encode(self, text: str) -> List[int]:
         if not text:
             return []
-        # Split on whitespace boundaries (keeping leading space attached to next word)
-        chunks: List[str] = []
-        cur = ""
-        for ch in text:
-            if ch in (" ", "\n", "\t") and cur and cur[-1] not in (" ", "\n", "\t"):
-                chunks.append(cur)
-                cur = ch
-            else:
-                cur += ch
-        if cur:
-            chunks.append(cur)
+        chunks = _QWEN_PRETOKENIZE_RE.findall(text)
 
         ids: List[int] = []
         for chunk in chunks:
@@ -179,6 +214,9 @@ def _configure_qwen_api(lib: ctypes.CDLL) -> ctypes.CDLL:
 
     lib.pi_qwen_vocab_size.argtypes = [ctypes.c_void_p]
     lib.pi_qwen_vocab_size.restype = ctypes.c_int32
+
+    lib.pi_qwen_kv_stats.argtypes = [ctypes.c_void_p]
+    lib.pi_qwen_kv_stats.restype = _CKVStats
 
     lib.pi_qwen_generate.argtypes = [
         ctypes.c_void_p,
@@ -247,6 +285,25 @@ class QwenEngine:
 
     def __del__(self) -> None:
         self.close()
+
+    def stats(self) -> KVStats:
+        """Query live KVBlockManager utilization and prefix-cache stats via the C-ABI."""
+        if not getattr(self, "_handle", None):
+            return KVStats(0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0)
+        st = self._lib.pi_qwen_kv_stats(self._handle)
+        return KVStats(
+            total_blocks=int(st.total_blocks),
+            active_blocks=int(st.active_blocks),
+            cached_free_blocks=int(st.cached_free_blocks),
+            free_blocks=int(st.free_blocks),
+            prefix_cache_hits=int(st.prefix_cache_hits),
+            prefix_cache_misses=int(st.prefix_cache_misses),
+            cow_copies=int(st.cow_copies),
+            evictions=int(st.evictions),
+            utilization=float(st.utilization),
+            peak_utilization=float(st.peak_utilization),
+            prefix_hit_rate=float(st.prefix_hit_rate),
+        )
 
     def prefill_logits(self, prompt_tokens: Sequence[int]) -> List[float]:
         n = len(prompt_tokens)

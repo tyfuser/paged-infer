@@ -77,8 +77,25 @@ public:
     /**
      * Ensure capacity for appending one decode token to an existing sequence block table.
      * Performs Copy-on-Write if the tail block is shared (ref_count > 1).
+     * When CoW triggers, writes the source and destination physical block IDs to
+     * `out_cow_src_block` and `out_cow_dst_block` (if non-null) so callers can copy
+     * the existing K/V prefix slots `[0..slot-1]` across layers.
      */
-    bool append_token_slot(std::vector<int32_t>& block_table, int32_t current_seq_len);
+    bool append_token_slot(
+        std::vector<int32_t>& block_table,
+        int32_t current_seq_len,
+        int32_t* out_cow_src_block = nullptr,
+        int32_t* out_cow_dst_block = nullptr);
+
+    /**
+     * Copy-on-Write detach the tail block of `block_table` if it is shared (`ref_count > 1`).
+     * Writes source and destination physical block IDs to `out_cow_src_block` / `out_cow_dst_block`
+     * when a detach occurs (otherwise sets them to -1).
+     */
+    bool detach_shared_tail(
+        std::vector<int32_t>& block_table,
+        int32_t* out_cow_src_block = nullptr,
+        int32_t* out_cow_dst_block = nullptr);
 
     /**
      * Release all blocks owned by a finished or preempted sequence.

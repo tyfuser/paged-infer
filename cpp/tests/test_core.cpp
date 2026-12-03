@@ -54,8 +54,12 @@ void test_block_allocator_prefix_cache_and_cow() {
     // Appending a token at non-boundary on a shared tail block triggers Copy-on-Write
     std::vector<int32_t> shared_tail = *tbl_c;
     const int32_t old_tail = shared_tail.back();
-    CHECK(mgr.append_token_slot(shared_tail, /*current_seq_len=*/7));
+    int32_t cow_src = -1;
+    int32_t cow_dst = -1;
+    CHECK(mgr.append_token_slot(shared_tail, /*current_seq_len=*/7, &cow_src, &cow_dst));
     CHECK(shared_tail.back() != old_tail);
+    CHECK(cow_src == old_tail);
+    CHECK(cow_dst == shared_tail.back());
     CHECK(mgr.stats().cow_copies == 1);
 
     mgr.free_sequence(*tbl_a);
@@ -66,6 +70,117 @@ void test_block_allocator_prefix_cache_and_cow() {
     const MemoryStats st = mgr.stats();
     CHECK(st.active_blocks == 0);
     CHECK(st.free_blocks + st.cached_free_blocks == 16);
+}
+
+void test_cow_kv_block_copy_numerical_equivalence() {
+    AttentionConfig cfg;
+    cfg.num_q_heads = 4;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 16;
+    cfg.block_size = 4;
+
+    const int32_t num_phys_blocks = 12;
+    KVBlockManager mgr(num_phys_blocks, cfg.block_size, /*enable_prefix_cache=*/true);
+
+    // Two prompts share an exact block_size-aligned prefix (2 full blocks = 8 tokens)
+    std::vector<int32_t> prefix = {10, 11, 12, 13, 14, 15, 16, 17};
+    int32_t cached_a = 0;
+    auto tbl_a = mgr.allocate_prompt(prefix, &cached_a);
+    CHECK(tbl_a.has_value() && cached_a == 0);
+
+    int32_t cached_b = 0;
+    auto tbl_b = mgr.allocate_prompt(prefix, &cached_b);
+    CHECK(tbl_b.has_value() && cached_b == 8);
+    CHECK((*tbl_b)[0] == (*tbl_a)[0] && (*tbl_b)[1] == (*tbl_a)[1]);
+    CHECK(mgr.ref_count((*tbl_b)[1]) == 2);
+
+    std::mt19937 rng(123);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    std::vector<float> query(cfg.num_q_heads * cfg.head_dim);
+    for (float& x : query) x = dist(rng);
+
+    const size_t block_stride =
+        static_cast<size_t>(cfg.num_kv_heads) * cfg.block_size * cfg.head_dim;
+    const size_t kv_head_stride = static_cast<size_t>(cfg.block_size) * cfg.head_dim;
+    std::vector<float> k_cache(static_cast<size_t>(num_phys_blocks) * block_stride, 0.0f);
+    std::vector<float> v_cache(static_cast<size_t>(num_phys_blocks) * block_stride, 0.0f);
+
+    std::vector<float> k_dense_a(8 * cfg.num_kv_heads * cfg.head_dim);
+    std::vector<float> v_dense_a(8 * cfg.num_kv_heads * cfg.head_dim);
+    for (float& x : k_dense_a) x = dist(rng);
+    for (float& x : v_dense_a) x = dist(rng);
+
+    // Populate shared prefix KV slots [0..7] into physical blocks
+    for (int32_t t = 0; t < 8; ++t) {
+        const int32_t pb = (*tbl_a)[t / cfg.block_size];
+        const int32_t slot = t % cfg.block_size;
+        for (int32_t kvh = 0; kvh < cfg.num_kv_heads; ++kvh) {
+            const size_t d_off = (static_cast<size_t>(t) * cfg.num_kv_heads + kvh) * cfg.head_dim;
+            const size_t p_off = static_cast<size_t>(pb) * block_stride +
+                                 static_cast<size_t>(kvh) * kv_head_stride +
+                                 static_cast<size_t>(slot) * cfg.head_dim;
+            for (int32_t d = 0; d < cfg.head_dim; ++d) {
+                k_cache[p_off + d] = k_dense_a[d_off + d];
+                v_cache[p_off + d] = v_dense_a[d_off + d];
+            }
+        }
+    }
+
+    // Trigger CoW detach on sequence B at slot = 3 (pos = 7, last slot of shared block)
+    int32_t cow_src = -1;
+    int32_t cow_dst = -1;
+    CHECK(mgr.detach_shared_tail(*tbl_b, &cow_src, &cow_dst));
+    CHECK(cow_src >= 0 && cow_dst >= 0 && cow_src != cow_dst);
+
+    // Copy prefix slots [0..slot-1] from cow_src to cow_dst across all KV heads
+    const int32_t slot = 3;
+    const size_t copy_elems = static_cast<size_t>(slot) * cfg.head_dim;
+    for (int32_t kvh = 0; kvh < cfg.num_kv_heads; ++kvh) {
+        const size_t src_off = static_cast<size_t>(cow_src) * block_stride +
+                               static_cast<size_t>(kvh) * kv_head_stride;
+        const size_t dst_off = static_cast<size_t>(cow_dst) * block_stride +
+                               static_cast<size_t>(kvh) * kv_head_stride;
+        std::copy_n(k_cache.data() + src_off, copy_elems, k_cache.data() + dst_off);
+        std::copy_n(v_cache.data() + src_off, copy_elems, v_cache.data() + dst_off);
+    }
+
+    // Write diverged token K/V at slot 3 of sequence B's detached block
+    std::vector<float> k_dense_b = k_dense_a;
+    std::vector<float> v_dense_b = v_dense_a;
+    for (int32_t kvh = 0; kvh < cfg.num_kv_heads; ++kvh) {
+        const size_t d_off = (static_cast<size_t>(7) * cfg.num_kv_heads + kvh) * cfg.head_dim;
+        const size_t p_off = static_cast<size_t>(cow_dst) * block_stride +
+                             static_cast<size_t>(kvh) * kv_head_stride +
+                             static_cast<size_t>(slot) * cfg.head_dim;
+        for (int32_t d = 0; d < cfg.head_dim; ++d) {
+            const float kv_k = dist(rng);
+            const float kv_v = dist(rng);
+            k_dense_b[d_off + d] = kv_k;
+            v_dense_b[d_off + d] = kv_v;
+            k_cache[p_off + d] = kv_k;
+            v_cache[p_off + d] = kv_v;
+        }
+    }
+
+    // Verify both sequence A (original) and sequence B (CoW-detached) match dense reference
+    std::vector<float> out_a(cfg.num_q_heads * cfg.head_dim), ref_a(cfg.num_q_heads * cfg.head_dim);
+    std::vector<float> out_b(cfg.num_q_heads * cfg.head_dim), ref_b(cfg.num_q_heads * cfg.head_dim);
+    paged_attention_decode(cfg, query.data(), k_cache.data(), v_cache.data(), tbl_a->data(), 8, out_a.data());
+    dense_attention_decode_ref(cfg, query.data(), k_dense_a.data(), v_dense_a.data(), 8, ref_a.data());
+    paged_attention_decode(cfg, query.data(), k_cache.data(), v_cache.data(), tbl_b->data(), 8, out_b.data());
+    dense_attention_decode_ref(cfg, query.data(), k_dense_b.data(), v_dense_b.data(), 8, ref_b.data());
+
+    float err_a = 0.0f, err_b = 0.0f;
+    for (size_t i = 0; i < out_a.size(); ++i) {
+        err_a = std::max(err_a, std::fabs(out_a[i] - ref_a[i]));
+        err_b = std::max(err_b, std::fabs(out_b[i] - ref_b[i]));
+    }
+    CHECK(err_a < 1e-5f);
+    CHECK(err_b < 1e-5f);
+    mgr.free_sequence(*tbl_a);
+    mgr.free_sequence(*tbl_b);
+    std::cout << "[PASS] CoW KV block copy numerical equivalence (err_a=" << err_a
+              << ", err_b=" << err_b << ")\n";
 }
 
 void test_paged_attention_numerical_equivalence() {
@@ -213,6 +328,7 @@ int main() {
     try {
         test_block_allocator_prefix_cache_and_cow();
         std::cout << "[PASS] KVBlockManager allocation, prefix caching & CoW\n";
+        test_cow_kv_block_copy_numerical_equivalence();
         test_paged_attention_numerical_equivalence();
         test_scheduler_continuous_vs_static_and_preemption();
         test_moe_router_balance_and_skew();

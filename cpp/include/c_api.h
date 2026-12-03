@@ -30,6 +30,20 @@ struct CGenStats {
     double decode_tok_per_s;
 };
 
+struct CKVStats {
+    int32_t total_blocks;
+    int32_t active_blocks;
+    int32_t cached_free_blocks;
+    int32_t free_blocks;
+    uint64_t prefix_cache_hits;
+    uint64_t prefix_cache_misses;
+    uint64_t cow_copies;
+    uint64_t evictions;
+    double utilization;
+    double peak_utilization;
+    double prefix_hit_rate;
+};
+
 typedef void (*pi_token_callback_t)(int32_t token_id, void* user_data);
 
 struct CServingSummary pi_run_simulation(
@@ -87,6 +101,8 @@ struct CGenStats pi_qwen_generate_stream(
     void* user_data);
 
 int32_t pi_qwen_vocab_size(void* handle);
+
+struct CKVStats pi_qwen_kv_stats(void* handle);
 
 void pi_qwen_prefill_logits(
     void* handle,

@@ -45,6 +45,9 @@ struct PinferHeader {
 static_assert(sizeof(PinferHeader) == 64, "PinferHeader must be 64 bytes");
 
 MatrixView consume_matrix(const uint8_t*& ptr, const uint8_t* end, int32_t rows, int32_t cols, int32_t quant_type) {
+    if (reinterpret_cast<uintptr_t>(ptr) % alignof(float) != 0) {
+        throw std::runtime_error("Misaligned .pinfer matrix pointer (expected 4-byte alignment)");
+    }
     if (quant_type != 0 && (cols % kQ8GroupSize != 0)) {
         throw std::runtime_error("Quantized matrix cols must be divisible by group size 32");
     }
@@ -85,6 +88,9 @@ MatrixView consume_matrix(const uint8_t*& ptr, const uint8_t* end, int32_t rows,
 }
 
 const float* consume_vec(const uint8_t*& ptr, const uint8_t* end, int32_t n) {
+    if (reinterpret_cast<uintptr_t>(ptr) % alignof(float) != 0) {
+        throw std::runtime_error("Misaligned .pinfer FP32 vector pointer (expected 4-byte alignment)");
+    }
     const size_t bytes = static_cast<size_t>(n) * sizeof(float);
     if (static_cast<size_t>(end - ptr) < bytes) {
         throw std::runtime_error("Truncated .pinfer FP32 vector");
@@ -210,102 +216,129 @@ private:
     std::exception_ptr first_exc = nullptr;
 };
 
+QwenPagedEngine::MappedFile::MappedFile(const std::string& path) {
+    fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        throw std::runtime_error("Failed to open model file: " + path);
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(PinferHeader))) {
+        reset();
+        throw std::runtime_error("Invalid model file size: " + path);
+    }
+    size = static_cast<size_t>(st.st_size);
+    void* mapped = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapped == MAP_FAILED) {
+        reset();
+        throw std::runtime_error("mmap failed for: " + path);
+    }
+    ptr = mapped;
+}
+
+QwenPagedEngine::MappedFile::~MappedFile() {
+    reset();
+}
+
+QwenPagedEngine::MappedFile::MappedFile(MappedFile&& other) noexcept
+    : fd(other.fd), ptr(other.ptr), size(other.size) {
+    other.fd = -1;
+    other.ptr = nullptr;
+    other.size = 0;
+}
+
+QwenPagedEngine::MappedFile& QwenPagedEngine::MappedFile::operator=(MappedFile&& other) noexcept {
+    if (this != &other) {
+        reset();
+        fd = other.fd;
+        ptr = other.ptr;
+        size = other.size;
+        other.fd = -1;
+        other.ptr = nullptr;
+        other.size = 0;
+    }
+    return *this;
+}
+
+void QwenPagedEngine::MappedFile::reset() noexcept {
+    if (ptr != nullptr && ptr != MAP_FAILED) {
+        ::munmap(ptr, size);
+    }
+    ptr = nullptr;
+    size = 0;
+    if (fd >= 0) {
+        ::close(fd);
+    }
+    fd = -1;
+}
+
 QwenPagedEngine::QwenPagedEngine(
     const std::string& model_path,
     int32_t num_kv_blocks,
     int32_t block_size,
     bool enable_prefix_cache,
-    int32_t num_threads) {
-    fd_ = ::open(model_path.c_str(), O_RDONLY);
-    if (fd_ < 0) {
-        throw std::runtime_error("Failed to open model file: " + model_path);
-    }
-    struct stat st {};
-    if (::fstat(fd_, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(PinferHeader))) {
-        ::close(fd_);
-        fd_ = -1;
-        throw std::runtime_error("Invalid model file size: " + model_path);
-    }
-    mmap_size_ = static_cast<size_t>(st.st_size);
-    mmap_ptr_ = ::mmap(nullptr, mmap_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-    if (mmap_ptr_ == MAP_FAILED) {
-        ::close(fd_);
-        fd_ = -1;
-        mmap_ptr_ = nullptr;
-        throw std::runtime_error("mmap failed for: " + model_path);
+    int32_t num_threads)
+    : mapped_file_(model_path) {
+    const auto* hdr = reinterpret_cast<const PinferHeader*>(mapped_file_.ptr);
+    if (std::memcmp(hdr->magic, "PINF", 4) != 0 || hdr->version != 1) {
+        throw std::runtime_error("Unsupported .pinfer magic or version");
     }
 
-    int32_t q_dim = 0;
-    int32_t kv_dim = 0;
-    try {
-        const auto* hdr = reinterpret_cast<const PinferHeader*>(mmap_ptr_);
-        if (std::memcmp(hdr->magic, "PINF", 4) != 0 || hdr->version != 1) {
-            throw std::runtime_error("Unsupported .pinfer magic or version");
-        }
+    cfg_.quant_type = hdr->quant_type;
+    cfg_.hidden_size = hdr->hidden_size;
+    cfg_.intermediate_size = hdr->intermediate_size;
+    cfg_.num_layers = hdr->num_layers;
+    cfg_.num_q_heads = hdr->num_q_heads;
+    cfg_.num_kv_heads = hdr->num_kv_heads;
+    cfg_.head_dim = hdr->head_dim;
+    cfg_.vocab_size = hdr->vocab_size;
+    cfg_.tie_word_embeddings = hdr->tie_word_embeddings;
+    cfg_.rms_norm_eps = hdr->rms_norm_eps;
+    cfg_.rope_theta = hdr->rope_theta;
 
-        cfg_.quant_type = hdr->quant_type;
-        cfg_.hidden_size = hdr->hidden_size;
-        cfg_.intermediate_size = hdr->intermediate_size;
-        cfg_.num_layers = hdr->num_layers;
-        cfg_.num_q_heads = hdr->num_q_heads;
-        cfg_.num_kv_heads = hdr->num_kv_heads;
-        cfg_.head_dim = hdr->head_dim;
-        cfg_.vocab_size = hdr->vocab_size;
-        cfg_.tie_word_embeddings = hdr->tie_word_embeddings;
-        cfg_.rms_norm_eps = hdr->rms_norm_eps;
-        cfg_.rope_theta = hdr->rope_theta;
-
-        if (cfg_.quant_type < 0 || cfg_.quant_type > 2 ||
-            cfg_.hidden_size <= 0 || cfg_.intermediate_size <= 0 || cfg_.num_layers <= 0 ||
-            cfg_.num_q_heads <= 0 || cfg_.num_kv_heads <= 0 || cfg_.head_dim <= 0 ||
-            (cfg_.head_dim % 2) != 0 || cfg_.vocab_size <= 0 ||
-            (cfg_.num_q_heads % cfg_.num_kv_heads) != 0) {
-            throw std::runtime_error("Invalid .pinfer model dimensions or quant_type in header");
-        }
-
-        const int32_t hw = static_cast<int32_t>(std::thread::hardware_concurrency());
-        num_threads_ = (num_threads > 0) ? num_threads : std::max(1, std::min(8, hw));
-        pool_ = std::make_unique<ThreadPool>(num_threads_);
-
-        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mmap_ptr_) + sizeof(PinferHeader);
-        const uint8_t* end = reinterpret_cast<const uint8_t*>(mmap_ptr_) + mmap_size_;
-        q_dim = cfg_.num_q_heads * cfg_.head_dim;
-        kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
-
-        const int32_t embed_quant_type =
-            (hdr->embed_quant_encoded == 0) ? cfg_.quant_type : (hdr->embed_quant_encoded - 1);
-        if (embed_quant_type < 0 || embed_quant_type > 2) {
-            throw std::runtime_error("Invalid embed_quant_encoded in .pinfer header");
-        }
-
-        embed_tokens_ = consume_matrix(ptr, end, cfg_.vocab_size, cfg_.hidden_size, embed_quant_type);
-        layers_.resize(cfg_.num_layers);
-        for (int32_t l = 0; l < cfg_.num_layers; ++l) {
-            auto& lw = layers_[l];
-            lw.input_norm = consume_vec(ptr, end, cfg_.hidden_size);
-            lw.q_proj = consume_matrix(ptr, end, q_dim, cfg_.hidden_size, cfg_.quant_type);
-            lw.q_bias = consume_vec(ptr, end, q_dim);
-            lw.k_proj = consume_matrix(ptr, end, kv_dim, cfg_.hidden_size, cfg_.quant_type);
-            lw.k_bias = consume_vec(ptr, end, kv_dim);
-            lw.v_proj = consume_matrix(ptr, end, kv_dim, cfg_.hidden_size, cfg_.quant_type);
-            lw.v_bias = consume_vec(ptr, end, kv_dim);
-            lw.o_proj = consume_matrix(ptr, end, cfg_.hidden_size, q_dim, cfg_.quant_type);
-            lw.post_attn_norm = consume_vec(ptr, end, cfg_.hidden_size);
-            lw.gate_proj = consume_matrix(ptr, end, cfg_.intermediate_size, cfg_.hidden_size, cfg_.quant_type);
-            lw.up_proj = consume_matrix(ptr, end, cfg_.intermediate_size, cfg_.hidden_size, cfg_.quant_type);
-            lw.down_proj = consume_matrix(ptr, end, cfg_.hidden_size, cfg_.intermediate_size, cfg_.quant_type);
-        }
-        final_norm_ = consume_vec(ptr, end, cfg_.hidden_size);
-        lm_head_ = cfg_.tie_word_embeddings
-                       ? embed_tokens_
-                       : consume_matrix(ptr, end, cfg_.vocab_size, cfg_.hidden_size, embed_quant_type);
-    } catch (...) {
-        ::munmap(mmap_ptr_, mmap_size_);
-        mmap_ptr_ = nullptr;
-        ::close(fd_);
-        fd_ = -1;
-        throw;
+    if (cfg_.quant_type < 0 || cfg_.quant_type > 2 ||
+        cfg_.hidden_size <= 0 || cfg_.intermediate_size <= 0 || cfg_.num_layers <= 0 ||
+        cfg_.num_q_heads <= 0 || cfg_.num_kv_heads <= 0 || cfg_.head_dim <= 0 ||
+        (cfg_.head_dim % 2) != 0 || cfg_.vocab_size <= 0 ||
+        (cfg_.num_q_heads % cfg_.num_kv_heads) != 0) {
+        throw std::runtime_error("Invalid .pinfer model dimensions or quant_type in header");
     }
+
+    const int32_t hw = static_cast<int32_t>(std::thread::hardware_concurrency());
+    num_threads_ = (num_threads > 0) ? num_threads : std::max(1, std::min(8, hw));
+    pool_ = std::make_unique<ThreadPool>(num_threads_);
+
+    const uint8_t* ptr = mapped_file_.bytes() + sizeof(PinferHeader);
+    const uint8_t* end = mapped_file_.bytes() + mapped_file_.size;
+    const int32_t q_dim = cfg_.num_q_heads * cfg_.head_dim;
+    const int32_t kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
+
+    const int32_t embed_quant_type =
+        (hdr->embed_quant_encoded == 0) ? cfg_.quant_type : (hdr->embed_quant_encoded - 1);
+    if (embed_quant_type < 0 || embed_quant_type > 2) {
+        throw std::runtime_error("Invalid embed_quant_encoded in .pinfer header");
+    }
+
+    embed_tokens_ = consume_matrix(ptr, end, cfg_.vocab_size, cfg_.hidden_size, embed_quant_type);
+    layers_.resize(cfg_.num_layers);
+    for (int32_t l = 0; l < cfg_.num_layers; ++l) {
+        auto& lw = layers_[l];
+        lw.input_norm = consume_vec(ptr, end, cfg_.hidden_size);
+        lw.q_proj = consume_matrix(ptr, end, q_dim, cfg_.hidden_size, cfg_.quant_type);
+        lw.q_bias = consume_vec(ptr, end, q_dim);
+        lw.k_proj = consume_matrix(ptr, end, kv_dim, cfg_.hidden_size, cfg_.quant_type);
+        lw.k_bias = consume_vec(ptr, end, kv_dim);
+        lw.v_proj = consume_matrix(ptr, end, kv_dim, cfg_.hidden_size, cfg_.quant_type);
+        lw.v_bias = consume_vec(ptr, end, kv_dim);
+        lw.o_proj = consume_matrix(ptr, end, cfg_.hidden_size, q_dim, cfg_.quant_type);
+        lw.post_attn_norm = consume_vec(ptr, end, cfg_.hidden_size);
+        lw.gate_proj = consume_matrix(ptr, end, cfg_.intermediate_size, cfg_.hidden_size, cfg_.quant_type);
+        lw.up_proj = consume_matrix(ptr, end, cfg_.intermediate_size, cfg_.hidden_size, cfg_.quant_type);
+        lw.down_proj = consume_matrix(ptr, end, cfg_.hidden_size, cfg_.intermediate_size, cfg_.quant_type);
+    }
+    final_norm_ = consume_vec(ptr, end, cfg_.hidden_size);
+    lm_head_ = cfg_.tie_word_embeddings
+                   ? embed_tokens_
+                   : consume_matrix(ptr, end, cfg_.vocab_size, cfg_.hidden_size, embed_quant_type);
 
     kv_manager_ = std::make_unique<KVBlockManager>(num_kv_blocks, block_size, enable_prefix_cache);
     const size_t layer_kv_elems =
@@ -347,12 +380,37 @@ QwenPagedEngine::QwenPagedEngine(
     logits_.resize(cfg_.vocab_size);
 }
 
-QwenPagedEngine::~QwenPagedEngine() {
-    if (mmap_ptr_ != nullptr && mmap_ptr_ != MAP_FAILED) {
-        ::munmap(mmap_ptr_, mmap_size_);
+QwenPagedEngine::~QwenPagedEngine() = default;
+
+void QwenPagedEngine::copy_kv_block_prefix(int32_t src_block, int32_t dst_block, int32_t num_slots) {
+    if (src_block == dst_block || num_slots <= 0) {
+        return;
     }
-    if (fd_ >= 0) {
-        ::close(fd_);
+    const int32_t block_size = kv_manager_->block_size();
+    if (src_block < 0 || src_block >= kv_manager_->num_blocks() ||
+        dst_block < 0 || dst_block >= kv_manager_->num_blocks()) {
+        throw std::out_of_range("CoW physical block id out of KV pool bounds");
+    }
+    const int32_t slots_to_copy = std::min(num_slots, block_size);
+    const size_t block_stride =
+        static_cast<size_t>(cfg_.num_kv_heads) * static_cast<size_t>(block_size) *
+        static_cast<size_t>(cfg_.head_dim);
+    const size_t kv_head_stride =
+        static_cast<size_t>(block_size) * static_cast<size_t>(cfg_.head_dim);
+    const size_t copy_bytes =
+        static_cast<size_t>(slots_to_copy) * static_cast<size_t>(cfg_.head_dim) * sizeof(float);
+
+    for (int32_t l = 0; l < cfg_.num_layers; ++l) {
+        for (int32_t kvh = 0; kvh < cfg_.num_kv_heads; ++kvh) {
+            const size_t src_off =
+                static_cast<size_t>(src_block) * block_stride +
+                static_cast<size_t>(kvh) * kv_head_stride;
+            const size_t dst_off =
+                static_cast<size_t>(dst_block) * block_stride +
+                static_cast<size_t>(kvh) * kv_head_stride;
+            std::memcpy(k_cache_[l].data() + dst_off, k_cache_[l].data() + src_off, copy_bytes);
+            std::memcpy(v_cache_[l].data() + dst_off, v_cache_[l].data() + src_off, copy_bytes);
+        }
     }
 }
 
@@ -668,6 +726,23 @@ GenerationResult QwenPagedEngine::generate(
     // Always run at least the last prompt token so we obtain next-token logits.
     const int32_t plen = static_cast<int32_t>(prompt_tokens.size());
     const int32_t start_pos = std::min(cached_tokens, plen - 1);
+    const int32_t block_size = kv_manager_->block_size();
+    peak_kv_utilization_ = std::max(peak_kv_utilization_, kv_manager_->stats().utilization());
+
+    // If the prompt ends on an exact block boundary and its tail block is shared (ref_count > 1),
+    // Copy-on-Write detach before forward_token writes slot `start_pos % block_size`.
+    if (plen > 0 && (plen % block_size == 0) && !block_table.empty() &&
+        kv_manager_->ref_count(block_table.back()) > 1) {
+        int32_t cow_src = -1;
+        int32_t cow_dst = -1;
+        if (!kv_manager_->detach_shared_tail(block_table, &cow_src, &cow_dst)) {
+            throw std::runtime_error("Out of KV-cache blocks during CoW detach");
+        }
+        if (cow_src >= 0 && cow_dst >= 0 && cow_src != cow_dst) {
+            copy_kv_block_prefix(cow_src, cow_dst, start_pos % block_size);
+        }
+        peak_kv_utilization_ = std::max(peak_kv_utilization_, kv_manager_->stats().utilization());
+    }
 
     for (int32_t pos = start_pos; pos < plen; ++pos) {
         const bool need_logits = (pos == plen - 1);
@@ -710,9 +785,15 @@ GenerationResult QwenPagedEngine::generate(
         if (step + 1 >= max_new_tokens) {
             break;
         }
-        if (!kv_manager_->append_token_slot(block_table, cur_len)) {
+        int32_t cow_src = -1;
+        int32_t cow_dst = -1;
+        if (!kv_manager_->append_token_slot(block_table, cur_len, &cow_src, &cow_dst)) {
             break;
         }
+        if (cow_src >= 0 && cow_dst >= 0 && cow_src != cow_dst) {
+            copy_kv_block_prefix(cow_src, cow_dst, cur_len % block_size);
+        }
+        peak_kv_utilization_ = std::max(peak_kv_utilization_, kv_manager_->stats().utilization());
         forward_token(next_tok, cur_len, block_table, true);
         ++cur_len;
         next_tok = argmax();

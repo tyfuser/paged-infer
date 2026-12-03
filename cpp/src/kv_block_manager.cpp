@@ -155,7 +155,53 @@ std::optional<std::vector<int32_t>> KVBlockManager::allocate_prompt(
     return table;
 }
 
-bool KVBlockManager::append_token_slot(std::vector<int32_t>& block_table, int32_t current_seq_len) {
+bool KVBlockManager::detach_shared_tail(
+    std::vector<int32_t>& block_table,
+    int32_t* out_cow_src_block,
+    int32_t* out_cow_dst_block) {
+    if (out_cow_src_block != nullptr) {
+        *out_cow_src_block = -1;
+    }
+    if (out_cow_dst_block != nullptr) {
+        *out_cow_dst_block = -1;
+    }
+    if (block_table.empty()) {
+        return false;
+    }
+
+    const int32_t tail_id = block_table.back();
+    PhysicalBlock& tail = blocks_[tail_id];
+    if (tail.ref_count > 1) {
+        // Copy-on-Write: detach shared block before mutating KV slots
+        const int32_t copy_id = allocate_single_block();
+        if (copy_id < 0) {
+            return false;
+        }
+        --tail.ref_count;
+        block_table.back() = copy_id;
+        ++cow_copies_;
+        if (out_cow_src_block != nullptr) {
+            *out_cow_src_block = tail_id;
+        }
+        if (out_cow_dst_block != nullptr) {
+            *out_cow_dst_block = copy_id;
+        }
+    }
+    return true;
+}
+
+bool KVBlockManager::append_token_slot(
+    std::vector<int32_t>& block_table,
+    int32_t current_seq_len,
+    int32_t* out_cow_src_block,
+    int32_t* out_cow_dst_block) {
+    if (out_cow_src_block != nullptr) {
+        *out_cow_src_block = -1;
+    }
+    if (out_cow_dst_block != nullptr) {
+        *out_cow_dst_block = -1;
+    }
+
     const int32_t slot_in_block = current_seq_len % block_size_;
     if (slot_in_block == 0) {
         const int32_t new_blk = allocate_single_block();
@@ -166,23 +212,7 @@ bool KVBlockManager::append_token_slot(std::vector<int32_t>& block_table, int32_
         return true;
     }
 
-    if (block_table.empty()) {
-        return false;
-    }
-
-    const int32_t tail_id = block_table.back();
-    PhysicalBlock& tail = blocks_[tail_id];
-    if (tail.ref_count > 1) {
-        // Copy-on-Write: detach shared block before mutating decode KV slot
-        const int32_t copy_id = allocate_single_block();
-        if (copy_id < 0) {
-            return false;
-        }
-        --tail.ref_count;
-        block_table.back() = copy_id;
-        ++cow_copies_;
-    }
-    return true;
+    return detach_shared_tail(block_table, out_cow_src_block, out_cow_dst_block);
 }
 
 void KVBlockManager::free_sequence(std::vector<int32_t>& block_table) {
