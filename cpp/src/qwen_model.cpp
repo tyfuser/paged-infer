@@ -38,7 +38,8 @@ struct PinferHeader {
     int32_t tie_word_embeddings;
     float rms_norm_eps;
     float rope_theta;
-    int32_t pad[3];
+    int32_t embed_quant_encoded;  // 0 = inherit quant_type, 1 = FP32, 2 = Q8_0, 3 = Q4_0
+    int32_t pad[2];
 };
 static_assert(sizeof(PinferHeader) == 64, "PinferHeader must be 64 bytes");
 
@@ -237,7 +238,13 @@ QwenPagedEngine::QwenPagedEngine(
         q_dim = cfg_.num_q_heads * cfg_.head_dim;
         kv_dim = cfg_.num_kv_heads * cfg_.head_dim;
 
-        embed_tokens_ = consume_matrix(ptr, end, cfg_.vocab_size, cfg_.hidden_size, cfg_.quant_type);
+        const int32_t embed_quant_type =
+            (hdr->embed_quant_encoded == 0) ? cfg_.quant_type : (hdr->embed_quant_encoded - 1);
+        if (embed_quant_type < 0 || embed_quant_type > 2) {
+            throw std::runtime_error("Invalid embed_quant_encoded in .pinfer header");
+        }
+
+        embed_tokens_ = consume_matrix(ptr, end, cfg_.vocab_size, cfg_.hidden_size, embed_quant_type);
         layers_.resize(cfg_.num_layers);
         for (int32_t l = 0; l < cfg_.num_layers; ++l) {
             auto& lw = layers_[l];
@@ -257,7 +264,7 @@ QwenPagedEngine::QwenPagedEngine(
         final_norm_ = consume_vec(ptr, end, cfg_.hidden_size);
         lm_head_ = cfg_.tie_word_embeddings
                        ? embed_tokens_
-                       : consume_matrix(ptr, end, cfg_.vocab_size, cfg_.hidden_size, cfg_.quant_type);
+                       : consume_matrix(ptr, end, cfg_.vocab_size, cfg_.hidden_size, embed_quant_type);
     } catch (...) {
         ::munmap(mmap_ptr_, mmap_size_);
         mmap_ptr_ = nullptr;

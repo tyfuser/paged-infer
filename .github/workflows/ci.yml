@@ -23,3 +23,8 @@ jobs:
           make bench
       - name: Run Python C-ABI integration tests
         run: PYTHONPATH=python python -m pytest -v
+      - name: Audit CUDA/HIP kernels for Wavefront-64 portability
+        uses: tyfuser/wave64-audit@main
+        with:
+          path: cuda/
+          fail-on: error

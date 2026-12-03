@@ -31,10 +31,17 @@
     } while (0)
 
 __device__ __forceinline__ float warp_reduce_sum_f32(float val) {
+#ifdef __HIP_PLATFORM_AMD__
+#pragma unroll
+    for (int offset = 32; offset > 0; offset >>= 1) {
+        val += __shfl_xor(val, offset);
+    }
+#else
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         val += __shfl_xor_sync(0xffffffffu, val, offset);
     }
+#endif
     return val;
 }
 
@@ -59,12 +66,13 @@ __global__ void paged_attention_fp16_splitkv_stage1(
     int32_t num_splits,
     float scale) {
     constexpr int HEAD_DIM = 128;
+    constexpr int ELEMS_PER_LANE = HEAD_DIM / 32;
     const int32_t seq_idx = blockIdx.x;
     const int32_t q_head = blockIdx.y;
     const int32_t split_idx = blockIdx.z;
     const int32_t tid = threadIdx.x;
-    const int32_t warp_id = tid >> 5;
-    const int32_t lane = tid & 31;
+    const int32_t warp_id = tid / warpSize;
+    const int32_t lane = tid & (warpSize - 1);
 
     const int32_t seq_len = seq_lens[seq_idx];
     const int32_t num_blocks = (seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
@@ -84,7 +92,7 @@ __global__ void paged_attention_fp16_splitkv_stage1(
     }
 
     const int32_t kv_head = q_head / (num_q_heads / num_kv_heads);
-    const int32_t d_off = lane * 4;  // 32 lanes * 4 halfs = 128
+    const int32_t d_off = lane * ELEMS_PER_LANE;  // 32 lanes * 4 halfs = 128
 
     // Load 4 halfs (64-bit uint2) of Q into FP32 registers
     const half* q_ptr = query + (static_cast<size_t>(seq_idx) * num_q_heads + q_head) * HEAD_DIM;
@@ -181,10 +189,11 @@ __global__ void paged_attention_fp16_splitkv_stage2(
     int32_t num_q_heads,
     int32_t num_splits) {
     constexpr int HEAD_DIM = 128;
+    constexpr int ELEMS_PER_LANE = HEAD_DIM / 32;
     const int32_t seq_idx = blockIdx.x;
     const int32_t q_head = blockIdx.y;
     const int32_t lane = threadIdx.x;
-    const int32_t d_off = lane * 4;
+    const int32_t d_off = lane * ELEMS_PER_LANE;
 
     const size_t base_meta = (static_cast<size_t>(seq_idx) * num_q_heads + q_head) * num_splits;
 
