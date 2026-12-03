@@ -1,3 +1,4 @@
+#include "c_api.h"
 #include "kv_block_manager.hpp"
 #include "moe_router.hpp"
 #include "paged_attention.hpp"
@@ -10,21 +11,6 @@
 #include <vector>
 
 extern "C" {
-
-struct CServingSummary {
-    int32_t completed_requests;
-    int32_t total_prompt_tokens;
-    int32_t total_generated_tokens;
-    int32_t total_preemptions;
-    double total_wall_time_ms;
-    double throughput_tok_per_s;
-    double ttft_p50_ms;
-    double ttft_p95_ms;
-    double tpot_p50_ms;
-    double tpot_p95_ms;
-    double peak_kv_utilization;
-    double prefix_cache_hit_rate;
-};
 
 /**
  * Run a serving simulation workload in the native C++17 scheduler.
@@ -96,15 +82,6 @@ void pi_paged_attention_decode(
     paged_infer::paged_attention_decode(cfg, query, k_cache, v_cache, block_table, seq_len, output);
 }
 
-struct CGenStats {
-    int32_t num_generated;
-    int32_t prompt_tokens;
-    int32_t cached_prefix_tokens;
-    double ttft_ms;
-    double total_ms;
-    double decode_tok_per_s;
-};
-
 void* pi_qwen_create(
     const char* model_path,
     int32_t num_kv_blocks,
@@ -123,16 +100,19 @@ void pi_qwen_destroy(void* handle) {
     delete static_cast<paged_infer::QwenPagedEngine*>(handle);
 }
 
-CGenStats pi_qwen_generate(
+CGenStats pi_qwen_generate_stream(
     void* handle,
     const int32_t* prompt_tokens,
     int32_t num_prompt_tokens,
     int32_t max_new_tokens,
     const int32_t* eos_tokens,
     int32_t num_eos_tokens,
-    int32_t* out_tokens) {
+    int32_t* out_tokens,
+    pi_token_callback_t on_token,
+    void* user_data) {
     try {
-        if (!handle || !prompt_tokens || num_prompt_tokens <= 0 || max_new_tokens <= 0 || !out_tokens) {
+        if (!handle || !prompt_tokens || num_prompt_tokens <= 0 || max_new_tokens <= 0 ||
+            (!out_tokens && !on_token)) {
             return CGenStats{-1, 0, 0, 0.0, 0.0, 0.0};
         }
         auto* engine = static_cast<paged_infer::QwenPagedEngine*>(handle);
@@ -140,10 +120,16 @@ CGenStats pi_qwen_generate(
         std::vector<int32_t> eos =
             (eos_tokens && num_eos_tokens > 0) ? std::vector<int32_t>(eos_tokens, eos_tokens + num_eos_tokens)
                                                : std::vector<int32_t>{};
-        const auto res = engine->generate(prompt, max_new_tokens, eos, 0.0f, nullptr);
+        std::function<void(int32_t)> cb = nullptr;
+        if (on_token) {
+            cb = [on_token, user_data](int32_t tok) { on_token(tok, user_data); };
+        }
+        const auto res = engine->generate(prompt, max_new_tokens, eos, 0.0f, std::move(cb));
         const int32_t n = std::min(max_new_tokens, static_cast<int32_t>(res.generated_tokens.size()));
-        for (int32_t i = 0; i < n; ++i) {
-            out_tokens[i] = res.generated_tokens[i];
+        if (out_tokens) {
+            for (int32_t i = 0; i < n; ++i) {
+                out_tokens[i] = res.generated_tokens[i];
+            }
         }
         return CGenStats{
             n,
@@ -156,6 +142,29 @@ CGenStats pi_qwen_generate(
     } catch (...) {
         return CGenStats{-1, 0, 0, 0.0, 0.0, 0.0};
     }
+}
+
+CGenStats pi_qwen_generate(
+    void* handle,
+    const int32_t* prompt_tokens,
+    int32_t num_prompt_tokens,
+    int32_t max_new_tokens,
+    const int32_t* eos_tokens,
+    int32_t num_eos_tokens,
+    int32_t* out_tokens) {
+    if (!out_tokens) {
+        return CGenStats{-1, 0, 0, 0.0, 0.0, 0.0};
+    }
+    return pi_qwen_generate_stream(
+        handle,
+        prompt_tokens,
+        num_prompt_tokens,
+        max_new_tokens,
+        eos_tokens,
+        num_eos_tokens,
+        out_tokens,
+        nullptr,
+        nullptr);
 }
 
 int32_t pi_qwen_vocab_size(void* handle) {
@@ -174,20 +183,25 @@ void pi_qwen_prefill_logits(
         }
         auto* engine = static_cast<paged_infer::QwenPagedEngine*>(handle);
         std::vector<int32_t> prompt(prompt_tokens, prompt_tokens + num_prompt_tokens);
-        auto& mgr = const_cast<paged_infer::KVBlockManager&>(engine->kv_manager());
+        auto& mgr = engine->kv_manager_mut();
         int32_t cached = 0;
         auto tbl = mgr.allocate_prompt(prompt, &cached);
         if (!tbl.has_value()) {
             std::memset(out_logits, 0, static_cast<size_t>(engine->config().vocab_size) * sizeof(float));
             return;
         }
+        struct BlockGuard {
+            paged_infer::KVBlockManager& m;
+            std::vector<int32_t>& t;
+            ~BlockGuard() { m.free_sequence(t); }
+        } guard{mgr, *tbl};
+
         for (int32_t pos = 0; pos < num_prompt_tokens; ++pos) {
             const auto& logits = engine->forward_token(prompt[pos], pos, *tbl, pos == num_prompt_tokens - 1);
             if (pos == num_prompt_tokens - 1) {
                 std::memcpy(out_logits, logits.data(), logits.size() * sizeof(float));
             }
         }
-        mgr.free_sequence(*tbl);
     } catch (...) {
         if (handle && out_logits) {
             const int32_t v = static_cast<paged_infer::QwenPagedEngine*>(handle)->config().vocab_size;

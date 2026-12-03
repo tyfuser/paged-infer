@@ -26,5 +26,5 @@ jobs:
       - name: Audit CUDA/HIP kernels for Wavefront-64 portability
         uses: tyfuser/wave64-audit@main
         with:
-          path: cuda/
+          paths: cuda/
           fail-on: error

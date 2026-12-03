@@ -1,10 +1,18 @@
 /*
- * Standalone CUDA verification & HBM bandwidth benchmark for paged_attention_decode_kernel.
+ * Legacy v1/v2 FP32 CUDA verification & warm-L2 microbenchmark for paged_attention_decode_kernel
+ * (NVIDIA sm_80 only; uses zero-filled warm-L2 buffers for quick profiling).
+ *
+ * For rigorous cold-L2 FP16 A800 benchmarks (PRNG data + shuffled block tables + 96 MiB L2 flush),
+ * use `cuda/bench_a800_rigorous.cu`.
  *
  * Build & run on NVIDIA A800/A100 (sm_80):
  *   nvcc -O3 -std=c++17 -arch=sm_80 cuda/bench_cuda_paged_attn.cu -o build/bench_cuda_paged_attn
  *   ./build/bench_cuda_paged_attn
  */
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+#error "Legacy sm_80-only benchmark. Use paged_attention_kernel.cu or bench_a800_rigorous.cu on ROCm/HIP."
+#endif
 
 #include "paged_attention_kernel.cu"
 

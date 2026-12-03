@@ -1,6 +1,7 @@
 """Zero-dependency OpenAI-compatible SSE Streaming Server & Prometheus /metrics endpoint for paged-infer."""
 from __future__ import annotations
 
+import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -96,14 +97,18 @@ def create_server(
                 self.wfile.write(body)
                 return
             if self.path == "/health":
-                self._send_json(200, {"status": "ok", "engine": "paged-infer-cpp17"})
+                mode = "native_qwen" if qwen_engine is not None else "simulation"
+                self._send_json(200, {"status": "ok", "engine": "paged-infer-cpp17", "mode": mode})
                 return
             if self.path == "/v1/models":
+                mode = "native_qwen" if qwen_engine is not None else "simulation"
+                model_id = "paged-infer-qwen" if qwen_engine is not None else "paged-infer-sim"
                 self._send_json(
                     200,
                     {
                         "object": "list",
-                        "data": [{"id": "paged-infer-sim", "object": "model", "owned_by": "tyfuser"}],
+                        "mode": mode,
+                        "data": [{"id": model_id, "object": "model", "owned_by": "tyfuser", "mode": mode}],
                     },
                 )
                 return
@@ -143,12 +148,48 @@ def create_server(
             max_tokens = min(int(req.get("max_tokens", 64)), 256)
             stream = bool(req.get("stream", False))
 
+            created = int(time.time())
+            completion_id = f"chatcmpl-pi-{created}"
+            model_name = req.get("model", "paged-infer-qwen" if qwen_engine is not None else "paged-infer-sim")
+
             if qwen_engine is not None:
                 sys_msg = next((m.get("content", "") for m in messages if m.get("role") == "system"), "You are a helpful assistant.")
                 usr_msg = " ".join(m.get("content", "") for m in messages if m.get("role") == "user")
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+
+                    def _emit_token(_tok_id: int, delta_text: str) -> None:
+                        chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": {"content": delta_text}, "finish_reason": None}],
+                        }
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+
+                    with engine_lock:
+                        gen = qwen_engine.chat_stream(
+                            sys_msg, usr_msg, max_new_tokens=max_tokens, on_token=_emit_token
+                        )
+                    hit_ratio = gen.cached_prefix_tokens / max(gen.prompt_tokens, 1)
+                    metrics.record(
+                        generated_tokens=len(gen.token_ids),
+                        throughput=gen.decode_tok_per_s,
+                        ttft_p95=gen.ttft_ms,
+                        kv_util=0.0,
+                        hit_rate=hit_ratio,
+                    )
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
                 with engine_lock:
                     gen = qwen_engine.chat(sys_msg, usr_msg, max_new_tokens=max_tokens)
-                    tokens = [qwen_engine.tokenizer.decode([tid]) for tid in gen.token_ids]
                 hit_ratio = gen.cached_prefix_tokens / max(gen.prompt_tokens, 1)
                 metrics.record(
                     generated_tokens=len(gen.token_ids),
@@ -157,34 +198,52 @@ def create_server(
                     kv_util=0.0,
                     hit_rate=hit_ratio,
                 )
-                prompt_tok_count = gen.prompt_tokens
-                gen_tok_count = len(gen.token_ids)
-            else:
-                prompt_text = " ".join(m.get("content", "") for m in messages)
-                prompt_len = max(16, len(prompt_text.split()) * 2)
-                sim = run_simulation(
-                    [SimulationRequest(0.0, prompt_len, max_tokens, shared_prefix_len=min(16, prompt_len))],
-                    policy=Policy.CHUNKED_PREFILL,
-                    enable_prefix_cache=True,
+                self._send_json(
+                    200,
+                    {
+                        "id": completion_id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": gen.text},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": gen.prompt_tokens,
+                            "completion_tokens": len(gen.token_ids),
+                            "total_tokens": gen.prompt_tokens + len(gen.token_ids),
+                        },
+                    },
                 )
-                metrics.record(
-                    generated_tokens=sim.total_generated_tokens,
-                    throughput=sim.throughput_tok_per_s,
-                    ttft_p95=sim.ttft_p95_ms,
-                    kv_util=sim.peak_kv_utilization,
-                    hit_rate=sim.prefix_cache_hit_rate,
-                )
-                tokens = [
-                    "[paged-infer] ",
-                    f"scheduled {prompt_len} prompt tokens ",
-                    f"-> {sim.total_generated_tokens} decode tokens ",
-                    f"(throughput={sim.throughput_tok_per_s:.1f} tok/s, ",
-                    f"ttft_p95={sim.ttft_p95_ms:.1f} ms).",
-                ]
-                prompt_tok_count = sim.total_prompt_tokens
-                gen_tok_count = sim.total_generated_tokens
-            created = int(time.time())
-            completion_id = f"chatcmpl-pi-{created}"
+                return
+
+            prompt_text = " ".join(m.get("content", "") for m in messages)
+            prompt_len = max(16, len(prompt_text.split()) * 2)
+            sim = run_simulation(
+                [SimulationRequest(0.0, prompt_len, max_tokens, shared_prefix_len=min(16, prompt_len))],
+                policy=Policy.CHUNKED_PREFILL,
+                enable_prefix_cache=True,
+            )
+            metrics.record(
+                generated_tokens=sim.total_generated_tokens,
+                throughput=sim.throughput_tok_per_s,
+                ttft_p95=sim.ttft_p95_ms,
+                kv_util=sim.peak_kv_utilization,
+                hit_rate=sim.prefix_cache_hit_rate,
+            )
+            tokens = [
+                "[paged-infer] ",
+                f"scheduled {prompt_len} prompt tokens ",
+                f"-> {sim.total_generated_tokens} decode tokens ",
+                f"(throughput={sim.throughput_tok_per_s:.1f} tok/s, ",
+                f"ttft_p95={sim.ttft_p95_ms:.1f} ms).",
+            ]
+            prompt_tok_count = sim.total_prompt_tokens
+            gen_tok_count = sim.total_generated_tokens
 
             if not stream:
                 self._send_json(
@@ -193,7 +252,7 @@ def create_server(
                         "id": completion_id,
                         "object": "chat.completion",
                         "created": created,
-                        "model": req.get("model", "paged-infer-sim"),
+                        "model": model_name,
                         "choices": [
                             {
                                 "index": 0,
@@ -219,7 +278,7 @@ def create_server(
                     "id": completion_id,
                     "object": "chat.completion.chunk",
                     "created": created,
-                    "model": req.get("model", "paged-infer-sim"),
+                    "model": model_name,
                     "choices": [{"index": 0, "delta": {"content": tok}, "finish_reason": None}],
                 }
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
@@ -230,7 +289,15 @@ def create_server(
     return ThreadingHTTPServer((host, port), Handler), metrics
 
 
-if __name__ == "__main__":
-    srv, _ = create_server("0.0.0.0", 8080)
-    print("paged-infer OpenAI-compatible server listening on http://0.0.0.0:8080")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="paged-infer OpenAI-compatible SSE server")
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
+    args = parser.parse_args()
+    srv, _ = create_server(args.host, args.port)
+    print(f"paged-infer OpenAI-compatible server listening on http://{args.host}:{args.port}")
     srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -98,6 +98,24 @@ __global__ void paged_attn_v5_gqa_splitkv_stage1(
         return;
     }
 
+#if PI_WARP_SIZE == 64
+    float2 q0[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const half* qp = query + (static_cast<size_t>(seq_idx) * num_q_heads + q_head_base + g) * HEAD_DIM;
+        const half2 qr = *reinterpret_cast<const half2*>(qp + d_off);
+        q0[g] = __half22float2(qr);
+    }
+
+    float m_i[G], l_i[G];
+    float a0[G], a1[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        m_i[g] = -FLT_MAX;
+        l_i[g] = 0.0f;
+        a0[g] = a1[g] = 0.0f;
+    }
+#else
     float2 q0[G], q1[G];
 #pragma unroll
     for (int g = 0; g < G; ++g) {
@@ -115,6 +133,7 @@ __global__ void paged_attn_v5_gqa_splitkv_stage1(
         l_i[g] = 0.0f;
         a0[g] = a1[g] = a2[g] = a3[g] = 0.0f;
     }
+#endif
 
     const int32_t* bt = block_tables + static_cast<size_t>(seq_idx) * max_blocks_per_seq;
     const size_t block_stride = static_cast<size_t>(num_kv_heads) * BLOCK_SIZE * HEAD_DIM;
@@ -129,6 +148,25 @@ __global__ void paged_attn_v5_gqa_splitkv_stage1(
                              static_cast<size_t>(kv_head) * kv_head_stride;
 
         for (int32_t t = 0; t < toks; ++t) {
+#if PI_WARP_SIZE == 64
+            const float2 k0 = __half22float2(
+                *reinterpret_cast<const half2*>(k_base + static_cast<size_t>(t) * HEAD_DIM + d_off));
+            const float2 v0 = __half22float2(
+                *reinterpret_cast<const half2*>(v_base + static_cast<size_t>(t) * HEAD_DIM + d_off));
+
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                const float dot = q0[g].x * k0.x + q0[g].y * k0.y;
+                const float score = warp_sum_f32(dot) * scale;
+                const float m_new = fmaxf(m_i[g], score);
+                const float alpha = (m_i[g] == -FLT_MAX) ? 0.0f : __expf(m_i[g] - m_new);
+                const float p = __expf(score - m_new);
+                l_i[g] = l_i[g] * alpha + p;
+                a0[g] = a0[g] * alpha + p * v0.x;
+                a1[g] = a1[g] * alpha + p * v0.y;
+                m_i[g] = m_new;
+            }
+#else
             const uint2 kr = *reinterpret_cast<const uint2*>(k_base + static_cast<size_t>(t) * HEAD_DIM + d_off);
             const uint2 vr = *reinterpret_cast<const uint2*>(v_base + static_cast<size_t>(t) * HEAD_DIM + d_off);
             const float2 k0 = __half22float2(*reinterpret_cast<const half2*>(&kr.x));
@@ -150,6 +188,7 @@ __global__ void paged_attn_v5_gqa_splitkv_stage1(
                 a3[g] = a3[g] * alpha + p * v1.y;
                 m_i[g] = m_new;
             }
+#endif
         }
     }
 
@@ -163,8 +202,12 @@ __global__ void paged_attn_v5_gqa_splitkv_stage1(
             smem_m[g][warp_id] = m_i[g];
             smem_l[g][warp_id] = l_i[g];
         }
+#if PI_WARP_SIZE == 64
+        *reinterpret_cast<float2*>(&smem_acc[g][warp_id][d_off]) = make_float2(a0[g], a1[g]);
+#else
         *reinterpret_cast<float4*>(&smem_acc[g][warp_id][d_off]) =
             make_float4(a0[g], a1[g], a2[g], a3[g]);
+#endif
     }
     __syncthreads();
 
@@ -173,6 +216,23 @@ __global__ void paged_attn_v5_gqa_splitkv_stage1(
         float mg = -FLT_MAX;
         for (int w = 0; w < NUM_WARPS; ++w) mg = fmaxf(mg, smem_m[g][w]);
         float lg = 0.0f;
+#if PI_WARP_SIZE == 64
+        float2 fa = make_float2(0.0f, 0.0f);
+        for (int w = 0; w < NUM_WARPS; ++w) {
+            if (smem_l[g][w] > 0.0f) {
+                const float sw = __expf(smem_m[g][w] - mg);
+                lg += smem_l[g][w] * sw;
+                const float2 x = *reinterpret_cast<const float2*>(&smem_acc[g][w][d_off]);
+                fa.x += x.x * sw; fa.y += x.y * sw;
+            }
+        }
+        const size_t meta = (static_cast<size_t>(seq_idx) * num_q_heads + q_head_base + g) * num_splits + split_idx;
+        if (lane == 0) {
+            partial_m[meta] = mg;
+            partial_l[meta] = lg;
+        }
+        *reinterpret_cast<float2*>(partial_out + meta * HEAD_DIM + d_off) = fa;
+#else
         float4 fa = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int w = 0; w < NUM_WARPS; ++w) {
             if (smem_l[g][w] > 0.0f) {
@@ -188,6 +248,7 @@ __global__ void paged_attn_v5_gqa_splitkv_stage1(
             partial_l[meta] = lg;
         }
         *reinterpret_cast<float4*>(partial_out + meta * HEAD_DIM + d_off) = fa;
+#endif
     }
 }
 
@@ -209,6 +270,22 @@ __global__ void paged_attn_v5_gqa_splitkv_stage2(
     float mg = -FLT_MAX;
     for (int s = 0; s < num_splits; ++s) mg = fmaxf(mg, partial_m[base + s]);
     float lg = 0.0f;
+#if PI_WARP_SIZE == 64
+    float2 acc = make_float2(0.0f, 0.0f);
+    for (int s = 0; s < num_splits; ++s) {
+        const float ls = partial_l[base + s];
+        if (ls > 0.0f) {
+            const float sw = __expf(partial_m[base + s] - mg);
+            lg += ls * sw;
+            const float2 p = *reinterpret_cast<const float2*>(partial_out + (base + s) * HEAD_DIM + d_off);
+            acc.x += p.x * sw; acc.y += p.y * sw;
+        }
+    }
+    const float inv_l = 1.0f / fmaxf(lg, 1e-12f);
+    const half2 h0 = __float22half2_rn(make_float2(acc.x * inv_l, acc.y * inv_l));
+    half* op = output + (static_cast<size_t>(seq_idx) * num_q_heads + q_head) * HEAD_DIM;
+    *reinterpret_cast<half2*>(op + d_off) = h0;
+#else
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (int s = 0; s < num_splits; ++s) {
         const float ls = partial_l[base + s];
@@ -227,6 +304,7 @@ __global__ void paged_attn_v5_gqa_splitkv_stage2(
     packed.y = *reinterpret_cast<const uint32_t*>(&h1);
     half* op = output + (static_cast<size_t>(seq_idx) * num_q_heads + q_head) * HEAD_DIM;
     *reinterpret_cast<uint2*>(op + d_off) = packed;
+#endif
 }
 
 static void cpu_fp32_ref(

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
@@ -118,7 +119,13 @@ struct QwenPagedEngine::ThreadPool {
             fn(0, total_rows);
             return;
         }
+        // Serialize concurrent callers so shared dispatch state and current_fn never race or dangle.
+        std::lock_guard<std::mutex> run_lk(run_mu);
         const int32_t chunk = (total_rows + n_workers - 1) / n_workers;
+        {
+            std::lock_guard<std::mutex> elk(exc_mu);
+            first_exc = nullptr;
+        }
         {
             std::lock_guard<std::mutex> lk(mu);
             current_fn = &fn;
@@ -129,15 +136,34 @@ struct QwenPagedEngine::ThreadPool {
         }
         cv_start.notify_all();
 
-        // Main thread executes the last slice
+        // Main thread executes the last slice; catch exceptions so we still join all workers first.
         const int32_t last_s = (n_workers - 1) * chunk;
         if (last_s < total_rows) {
-            fn(last_s, total_rows);
+            try {
+                fn(last_s, total_rows);
+            } catch (...) {
+                std::lock_guard<std::mutex> elk(exc_mu);
+                if (!first_exc) first_exc = std::current_exception();
+            }
         }
 
-        // Wait for worker threads
+        // Wait for all worker threads before returning or rethrowing so `current_fn` never dangles.
         while (remaining.load(std::memory_order_acquire) > 0) {
             std::this_thread::yield();
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            current_fn = nullptr;
+        }
+
+        std::exception_ptr rethrow_exc = nullptr;
+        {
+            std::lock_guard<std::mutex> elk(exc_mu);
+            rethrow_exc = first_exc;
+            first_exc = nullptr;
+        }
+        if (rethrow_exc) {
+            std::rethrow_exception(rethrow_exc);
         }
     }
 
@@ -158,7 +184,12 @@ private:
                 re = std::min(current_total, rs + current_chunk);
             }
             if (rs < re && fn != nullptr) {
-                (*fn)(rs, re);
+                try {
+                    (*fn)(rs, re);
+                } catch (...) {
+                    std::lock_guard<std::mutex> elk(exc_mu);
+                    if (!first_exc) first_exc = std::current_exception();
+                }
             }
             remaining.fetch_sub(1, std::memory_order_release);
         }
@@ -166,7 +197,9 @@ private:
 
     int32_t n_workers;
     std::vector<std::thread> workers;
+    std::mutex run_mu;
     std::mutex mu;
+    std::mutex exc_mu;
     std::condition_variable cv_start;
     uint64_t generation = 0;
     bool stop = false;
@@ -174,6 +207,7 @@ private:
     int32_t current_total = 0;
     int32_t current_chunk = 0;
     std::atomic<int32_t> remaining{0};
+    std::exception_ptr first_exc = nullptr;
 };
 
 QwenPagedEngine::QwenPagedEngine(
@@ -281,6 +315,24 @@ QwenPagedEngine::QwenPagedEngine(
     for (int32_t l = 0; l < cfg_.num_layers; ++l) {
         k_cache_[l].assign(layer_kv_elems, 0.0f);
         v_cache_[l].assign(layer_kv_elems, 0.0f);
+    }
+
+    // Precompute RoPE cos/sin table up to rope_cache_max_pos_ (default 4096)
+    const int32_t half_dim = cfg_.head_dim / 2;
+    rope_cos_.resize(static_cast<size_t>(rope_cache_max_pos_) * half_dim);
+    rope_sin_.resize(static_cast<size_t>(rope_cache_max_pos_) * half_dim);
+    std::vector<float> inv_freq(half_dim);
+    for (int32_t i = 0; i < half_dim; ++i) {
+        inv_freq[i] =
+            1.0f / std::pow(cfg_.rope_theta, static_cast<float>(2 * i) / static_cast<float>(cfg_.head_dim));
+    }
+    for (int32_t pos = 0; pos < rope_cache_max_pos_; ++pos) {
+        const size_t row = static_cast<size_t>(pos) * half_dim;
+        for (int32_t i = 0; i < half_dim; ++i) {
+            const float angle = static_cast<float>(pos) * inv_freq[i];
+            rope_cos_[row + i] = std::cos(angle);
+            rope_sin_[row + i] = std::sin(angle);
+        }
     }
 
     x_.resize(cfg_.hidden_size);
@@ -466,14 +518,31 @@ void QwenPagedEngine::rms_norm(const float* x, const float* weight, float* out, 
 void QwenPagedEngine::apply_rope(float* vec, int32_t num_heads, int32_t pos) const {
     // Qwen2 / HuggingFace rotate_half RoPE: pairs (i, i + head_dim/2)
     const int32_t half = cfg_.head_dim / 2;
-    for (int32_t h = 0; h < num_heads; ++h) {
-        float* vh = vec + static_cast<size_t>(h) * cfg_.head_dim;
-        for (int32_t i = 0; i < half; ++i) {
-            const float freq =
-                1.0f / std::pow(cfg_.rope_theta, static_cast<float>(2 * i) / static_cast<float>(cfg_.head_dim));
-            const float angle = static_cast<float>(pos) * freq;
-            const float c = std::cos(angle);
-            const float s = std::sin(angle);
+    if (pos >= 0 && pos < rope_cache_max_pos_) {
+        const float* cos_row = rope_cos_.data() + static_cast<size_t>(pos) * half;
+        const float* sin_row = rope_sin_.data() + static_cast<size_t>(pos) * half;
+        for (int32_t h = 0; h < num_heads; ++h) {
+            float* vh = vec + static_cast<size_t>(h) * cfg_.head_dim;
+            for (int32_t i = 0; i < half; ++i) {
+                const float c = cos_row[i];
+                const float s = sin_row[i];
+                const float x1 = vh[i];
+                const float x2 = vh[i + half];
+                vh[i] = x1 * c - x2 * s;
+                vh[i + half] = x2 * c + x1 * s;
+            }
+        }
+        return;
+    }
+    // Fallback for positions beyond precomputed cache table
+    for (int32_t i = 0; i < half; ++i) {
+        const float freq =
+            1.0f / std::pow(cfg_.rope_theta, static_cast<float>(2 * i) / static_cast<float>(cfg_.head_dim));
+        const float angle = static_cast<float>(pos) * freq;
+        const float c = std::cos(angle);
+        const float s = std::sin(angle);
+        for (int32_t h = 0; h < num_heads; ++h) {
+            float* vh = vec + static_cast<size_t>(h) * cfg_.head_dim;
             const float x1 = vh[i];
             const float x2 = vh[i + half];
             vh[i] = x1 * c - x2 * s;
@@ -584,6 +653,16 @@ GenerationResult QwenPagedEngine::generate(
         throw std::runtime_error("Out of KV-cache blocks");
     }
     std::vector<int32_t> block_table = std::move(*allocated);
+    struct BlockTableGuard {
+        KVBlockManager* mgr;
+        std::vector<int32_t>& table;
+        ~BlockTableGuard() {
+            if (mgr && !table.empty()) {
+                mgr->free_sequence(table);
+            }
+        }
+    };
+    BlockTableGuard block_guard{kv_manager_.get(), block_table};
 
     // Real Automatic Prefix Caching: skip prefill for all cached full blocks!
     // Always run at least the last prompt token so we obtain next-token logits.
@@ -647,7 +726,6 @@ GenerationResult QwenPagedEngine::generate(
             static_cast<double>(res.generated_tokens.size() - 1) / (decode_ms / 1000.0);
     }
 
-    kv_manager_->free_sequence(block_table);
     return res;
 }
 

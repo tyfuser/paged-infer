@@ -80,6 +80,7 @@ public:
 
     const QwenConfig& config() const noexcept { return cfg_; }
     const KVBlockManager& kv_manager() const noexcept { return *kv_manager_; }
+    KVBlockManager& kv_manager_mut() noexcept { return *kv_manager_; }
 
     /**
      * Run a single forward step for `token_id` at `pos`, writing K/V into `block_table`
@@ -125,6 +126,11 @@ private:
     // Persistent worker pool for zero-spawn-overhead parallel GEMV
     struct ThreadPool;
     std::unique_ptr<ThreadPool> pool_;
+
+    // Precomputed RoPE cos/sin lookup table: [rope_cache_max_pos_, head_dim / 2]
+    int32_t rope_cache_max_pos_ = 4096;
+    std::vector<float> rope_cos_;
+    std::vector<float> rope_sin_;
 
     // Real Paged KV Cache: [num_layers][num_blocks * num_kv_heads * block_size * head_dim]
     std::unique_ptr<KVBlockManager> kv_manager_;

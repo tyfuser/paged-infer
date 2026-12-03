@@ -66,7 +66,10 @@ def _write_synthetic_qwen(tmp_path: Path, quant: str = "q8_0"):
         json.dumps(
             {
                 "model": {"vocab": {f"t{i}": i for i in range(vocab)}, "merges": []},
-                "added_tokens": [{"id": 127, "content": "<|im_end|>", "special": True}],
+                "added_tokens": [
+                    {"id": 126, "content": "<|im_start|>", "special": True},
+                    {"id": 127, "content": "<|im_end|>", "special": True},
+                ],
             }
         ),
         encoding="utf-8",
@@ -110,3 +113,23 @@ def test_qwen_paged_engine_q4_0_prefix_cache(tmp_path: Path):
 
     assert warm.cached_prefix_tokens == 32
     assert warm.token_ids == ref.token_ids
+
+
+def test_qwen_paged_engine_c_abi_streaming_callback(tmp_path: Path):
+    model_path, tok_path = _write_synthetic_qwen(tmp_path, quant="q8_0")
+    prompt = list(range(1, 20))
+
+    eng = QwenEngine(model_path, tok_path, block_size=16, enable_prefix_cache=True, num_threads=2)
+    ref = eng.generate_tokens(prompt, max_new_tokens=6)
+
+    streamed_ids = []
+    streamed_chunks = []
+
+    def on_tok(tid: int, delta: str) -> None:
+        streamed_ids.append(tid)
+        streamed_chunks.append(delta)
+
+    res = eng.generate_stream(prompt, max_new_tokens=6, on_token=on_tok)
+    assert res.token_ids == ref.token_ids
+    assert streamed_ids == ref.token_ids
+    assert "".join(streamed_chunks) == res.text

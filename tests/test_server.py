@@ -18,10 +18,17 @@ def test_openai_compatible_sse_and_prometheus_metrics():
             html = resp.read().decode("utf-8")
             assert "paged-infer" in html and "Stream Completion" in html
 
-        # 1. Health check
+        # 1. Health check & models list report simulation mode honestly
         with urlopen(f"http://127.0.0.1:{port}/health") as resp:
             assert resp.status == 200
-            assert json.loads(resp.read())["engine"] == "paged-infer-cpp17"
+            health = json.loads(resp.read())
+            assert health["engine"] == "paged-infer-cpp17"
+            assert health["mode"] == "simulation"
+
+        with urlopen(f"http://127.0.0.1:{port}/v1/models") as resp:
+            assert resp.status == 200
+            models = json.loads(resp.read())
+            assert models["mode"] == "simulation"
 
         # 2. Streaming SSE completion
         body = json.dumps(
@@ -53,3 +60,58 @@ def test_openai_compatible_sse_and_prometheus_metrics():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_native_qwen_server_mode_and_sse_streaming(tmp_path):
+    from paged_infer.qwen import QwenEngine
+    from test_qwen_engine import _write_synthetic_qwen
+
+    model_path, tok_path = _write_synthetic_qwen(tmp_path, quant="q8_0")
+    # Map printable ASCII single-byte tokens so encode_chat() produces non-special tokens
+    vocab = {chr(33 + i): i for i in range(90)}
+    vocab.update({f"t{i}": i for i in range(90, 127) if i != 124})
+    tok_path.write_text(
+        json.dumps(
+            {
+                "model": {"vocab": vocab, "merges": []},
+                "added_tokens": [
+                    {"id": 124, "content": "<|im_start|>", "special": True},
+                    {"id": 127, "content": "<|im_end|>", "special": True},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    eng = QwenEngine(model_path, tok_path, block_size=16, enable_prefix_cache=True, num_threads=2)
+    server, _ = create_server("127.0.0.1", 0, qwen_engine=eng)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/health") as resp:
+            health = json.loads(resp.read())
+            assert health["mode"] == "native_qwen"
+
+        body = json.dumps(
+            {
+                "model": "paged-infer-qwen",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 5,
+                "stream": True,
+            }
+        ).encode("utf-8")
+        req = Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req) as resp:
+            assert resp.status == 200
+            sse_text = resp.read().decode("utf-8")
+            assert "chat.completion.chunk" in sse_text
+            assert "data: [DONE]" in sse_text
+    finally:
+        server.shutdown()
+        server.server_close()
+        eng.close()

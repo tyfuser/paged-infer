@@ -1,12 +1,18 @@
 /*
- * v3 FP16 (half) PagedAttention Decode Kernels for NVIDIA A800/A100 (sm_80) & ROCm-HIP:
- *   1. paged_attention_decode_fp16_v3_kernel:
- *      - 128-bit uint4 vectorized coalesced loads (8 FP16 elements per load)
- *      - FP32 register accumulation + 4-warp block-level online softmax
- *   2. paged_attention_decode_fp16_splitkv_kernel + reduce_splitkv_kernel (FlashDecoding):
- *      - Splits long KV sequences across NUM_SPLITS threadblocks along grid.z
- *        so even Batch=1 saturates all 108 SMs on NVIDIA A800-SXM4-80GB
+ * Legacy v3 FP16 (half) Split-KV PagedAttention Benchmark (NVIDIA sm_80 Warp-32 ONLY).
+ *
+ * NOTE:
+ * - This is an early development microbenchmark using zero-filled warm-L2 buffers.
+ * - For rigorous cold-L2 A800 numbers (PRNG data + shuffled block tables + 96 MiB L2 flush)
+ *   and Wavefront-64 portability, use `cuda/bench_a800_rigorous.cu` or
+ *   `cuda/paged_attention_kernel.cu`.
  */
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+#error "Legacy sm_80-only benchmark. Use paged_attention_kernel.cu or bench_a800_rigorous.cu on ROCm/HIP."
+#else
+constexpr int kCudaWarpSize = 32;
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -66,7 +72,7 @@ __global__ void paged_attention_fp16_splitkv_stage1(
     int32_t num_splits,
     float scale) {
     constexpr int HEAD_DIM = 128;
-    constexpr int ELEMS_PER_LANE = HEAD_DIM / 32;
+    constexpr int ELEMS_PER_LANE = HEAD_DIM / kCudaWarpSize;
     const int32_t seq_idx = blockIdx.x;
     const int32_t q_head = blockIdx.y;
     const int32_t split_idx = blockIdx.z;
@@ -189,7 +195,7 @@ __global__ void paged_attention_fp16_splitkv_stage2(
     int32_t num_q_heads,
     int32_t num_splits) {
     constexpr int HEAD_DIM = 128;
-    constexpr int ELEMS_PER_LANE = HEAD_DIM / 32;
+    constexpr int ELEMS_PER_LANE = HEAD_DIM / kCudaWarpSize;
     const int32_t seq_idx = blockIdx.x;
     const int32_t q_head = blockIdx.y;
     const int32_t lane = threadIdx.x;
@@ -318,7 +324,7 @@ int main() {
 
         paged_attention_fp16_splitkv_stage1<bs, 4><<<dim3(num_seqs, nq, nsplits), 128>>>(
             d_q, d_k, d_v, d_bt, d_lens, d_po, d_pm, d_pl, nq, nkv, bps, nsplits, scale);
-        paged_attention_fp16_splitkv_stage2<<<dim3(num_seqs, nq), 32>>>(
+        paged_attention_fp16_splitkv_stage2<<<dim3(num_seqs, nq), kCudaWarpSize>>>(
             d_po, d_pm, d_pl, d_out, nq, nsplits);
         CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -376,7 +382,7 @@ int main() {
         auto launch = [&]() {
             paged_attention_fp16_splitkv_stage1<bs, 4><<<dim3(cs.batch, nq, cs.splits), 128>>>(
                 d_q, d_k, d_v, d_bt, d_lens, d_po, d_pm, d_pl, nq, nkv, bps, cs.splits, scale);
-            paged_attention_fp16_splitkv_stage2<<<dim3(cs.batch, nq), 32>>>(
+            paged_attention_fp16_splitkv_stage2<<<dim3(cs.batch, nq), kCudaWarpSize>>>(
                 d_po, d_pm, d_pl, d_out, nq, cs.splits);
         };
         for (int i = 0; i < 10; ++i) launch();

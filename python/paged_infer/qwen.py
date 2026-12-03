@@ -5,9 +5,11 @@ import ctypes
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .engine import _load_library
+
+_TOKEN_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_int32, ctypes.c_void_p)
 
 
 @dataclass(frozen=True)
@@ -189,6 +191,19 @@ def _configure_qwen_api(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.pi_qwen_generate.restype = _CGenStats
 
+    lib.pi_qwen_generate_stream.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32),
+        _TOKEN_CALLBACK,
+        ctypes.c_void_p,
+    ]
+    lib.pi_qwen_generate_stream.restype = _CGenStats
+
     lib.pi_qwen_prefill_logits.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_int32),
@@ -263,6 +278,75 @@ class QwenEngine:
             decode_tok_per_s=st.decode_tok_per_s,
         )
 
+    def generate_stream(
+        self,
+        prompt_tokens: Sequence[int],
+        max_new_tokens: int = 64,
+        on_token: Optional[Callable[[int, str], None]] = None,
+    ) -> GenerationMetrics:
+        """Stream tokens incrementally via C-ABI callback as each token is sampled."""
+        n = len(prompt_tokens)
+        p_arr = (ctypes.c_int32 * n)(*prompt_tokens)
+        eos = self.tokenizer.eos_ids
+        eos_arr = (ctypes.c_int32 * len(eos))(*eos)
+        out_arr = (ctypes.c_int32 * max_new_tokens)()
+
+        streamed_ids: List[int] = []
+        emitted_text = ""
+        cb_error: List[BaseException] = []
+
+        def _cb(tok_id: int, _user_data: ctypes.c_void_p) -> None:
+            nonlocal emitted_text
+            if cb_error:
+                return
+            try:
+                tid = int(tok_id)
+                streamed_ids.append(tid)
+                if on_token is not None:
+                    full = self.tokenizer.decode(streamed_ids)
+                    delta = full[len(emitted_text) :]
+                    if delta:
+                        emitted_text = full
+                        on_token(tid, delta)
+            except BaseException as exc:  # noqa: BLE001
+                cb_error.append(exc)
+
+        c_cb = _TOKEN_CALLBACK(_cb) if on_token is not None else _TOKEN_CALLBACK()
+        st = self._lib.pi_qwen_generate_stream(
+            self._handle,
+            p_arr,
+            n,
+            max_new_tokens,
+            eos_arr,
+            len(eos),
+            out_arr,
+            c_cb,
+            None,
+        )
+        if cb_error:
+            raise cb_error[0]
+
+        gen_ids = [int(out_arr[i]) for i in range(max(0, st.num_generated))]
+        return GenerationMetrics(
+            token_ids=gen_ids,
+            text=self.tokenizer.decode(gen_ids),
+            prompt_tokens=st.prompt_tokens,
+            cached_prefix_tokens=st.cached_prefix_tokens,
+            ttft_ms=st.ttft_ms,
+            total_ms=st.total_ms,
+            decode_tok_per_s=st.decode_tok_per_s,
+        )
+
     def chat(self, system: str, user: str, max_new_tokens: int = 64) -> GenerationMetrics:
         prompt_ids = self.tokenizer.encode_chat(system, user)
         return self.generate_tokens(prompt_ids, max_new_tokens=max_new_tokens)
+
+    def chat_stream(
+        self,
+        system: str,
+        user: str,
+        max_new_tokens: int = 64,
+        on_token: Optional[Callable[[int, str], None]] = None,
+    ) -> GenerationMetrics:
+        prompt_ids = self.tokenizer.encode_chat(system, user)
+        return self.generate_stream(prompt_ids, max_new_tokens=max_new_tokens, on_token=on_token)
