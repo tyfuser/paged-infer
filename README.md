@@ -10,19 +10,23 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](python/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
-[Why This Exists](#why-this-exists-in-plain-english) · [30s Quick Start](#quick-start) · [Live Web Console](#live-web-console--cli) · [Real Benchmarks](#real-hardware-benchmarks) · [Architecture](#architecture)
+[Overview](#overview) · [30s Quick Start](#quick-start) · [Real Benchmarks](#real-hardware-benchmarks) · [Architecture](#architecture)
 
 </div>
 
+<p align="center">
+  <img src="docs/bench_chart.png" width="96%" alt="NVIDIA A800-SXM4-80GB CUDA latency progression and Apple Silicon Qwen2.5-0.5B-Instruct CPU decode throughput" />
+</p>
+
 ---
 
-## Why This Exists (In Plain English / 一句话看懂)
+## Overview
 
-Production LLM serving engines like vLLM and SGLang have hundreds of thousands of lines of code, making it hard to see how a prompt actually turns into streamed tokens on hardware. **`paged-infer`** distills the core ideas into a clean, end-to-end C++17 + CUDA/HIP engine that loads **real `Qwen2.5-0.5B-Instruct` weights** with zero PyTorch runtime:
+`paged-infer` is a readable, zero-PyTorch-runtime C++17 + CUDA/HIP LLM inference engine that executes **real `Qwen2.5-0.5B-Instruct` checkpoints** end-to-end:
 
-- **Paged KV-Cache (like OS virtual memory for RAM):** Instead of reserving one giant contiguous memory block per user (which wastes memory and causes OOM), we chop KV memory into fixed 16-token pages (`BlockTable`) allocated on demand.
-- **Automatic Prefix Caching (don't re-read the same system prompt twice):** When multiple requests share the same system prompt, we reuse the already-computed physical KV blocks — cutting real Time-To-First-Token (TTFT) by **2.77x–2.80x**.
-- **End-to-End Usable:** Includes a **Terminal CLI**, an **OpenAI-compatible `/v1/chat/completions` SSE server**, a **built-in Live Web Chat & Metrics Console (`http://localhost:8080`)**, and **Prometheus `/metrics`**.
+- **Paged KV-Cache (`BlockTable` + APC):** Partitions KV memory into fixed 16-token physical pages with two-phase prefix-cache commit and LRU eviction—reusing shared system-prompt KV blocks to cut real TTFT by **2.77x–2.80x**.
+- **CUDA/HIP & ARM NEON Kernels:** Portable Warp-32 (`float4`) / Wavefront-64 (`float2`) PagedAttention decode kernels + FP16 Split-KV FlashDecoding on NVIDIA A800, paired with ARM NEON Q8_0/Q4_0 GEMV + persistent ThreadPool on CPU.
+- **End-to-End Runtime:** Includes a terminal CLI (`python -m paged_infer.cli`), OpenAI-compatible `/v1/chat/completions` SSE server, built-in Live Web Console (`http://localhost:8080`), and Prometheus `/metrics`.
 
 ### Core Capabilities
 - **Real End-to-End C++17 Qwen2.5 Transformer Engine ([`qwen_model.cpp`](cpp/src/qwen_model.cpp))**: `mmap` zero-copy `.pinfer` checkpoint loading (**FP32**, group-32 **Q8_0**, and 4-bit **Q4_0** with **ARM NEON SIMD** + persistent worker ThreadPool GEMV), RMSNorm, RoPE (`theta=1e6`), SwiGLU MLP, and GQA PagedAttention writing directly into non-contiguous physical KV blocks.

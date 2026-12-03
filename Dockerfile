@@ -5,6 +5,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends g++ make && rm 
 WORKDIR /app
 COPY . .
 
-RUN make all && pip install --no-cache-dir pytest
+RUN make all && pip install --no-cache-dir pytest numpy
 
 CMD ["sh", "-c", "make test && make bench && PYTHONPATH=python pytest -v"]

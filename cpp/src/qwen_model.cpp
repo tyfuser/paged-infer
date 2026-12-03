@@ -220,6 +220,12 @@ QwenPagedEngine::QwenPagedEngine(
         cfg_.rms_norm_eps = hdr->rms_norm_eps;
         cfg_.rope_theta = hdr->rope_theta;
 
+        if (cfg_.hidden_size <= 0 || cfg_.intermediate_size <= 0 || cfg_.num_layers <= 0 ||
+            cfg_.num_q_heads <= 0 || cfg_.num_kv_heads <= 0 || cfg_.head_dim <= 0 ||
+            cfg_.vocab_size <= 0 || (cfg_.num_q_heads % cfg_.num_kv_heads) != 0) {
+            throw std::runtime_error("Invalid .pinfer model dimensions in header");
+        }
+
         const int32_t hw = static_cast<int32_t>(std::thread::hardware_concurrency());
         num_threads_ = (num_threads > 0) ? num_threads : std::max(1, std::min(8, hw));
         pool_ = std::make_unique<ThreadPool>(num_threads_);
@@ -290,6 +296,9 @@ QwenPagedEngine::~QwenPagedEngine() {
 }
 
 void QwenPagedEngine::embed_lookup(int32_t token_id, float* out) const {
+    if (token_id < 0 || token_id >= cfg_.vocab_size) {
+        throw std::out_of_range("token_id out of vocab_size bounds");
+    }
     const int32_t cols = embed_tokens_.cols;
     if (embed_tokens_.quant_type == 0) {
         const float* row = embed_tokens_.fp32_data + static_cast<size_t>(token_id) * cols;
@@ -474,7 +483,13 @@ const std::vector<float>& QwenPagedEngine::forward_token(
     const int32_t block_size = kv_manager_->block_size();
     const int32_t lb = pos / block_size;
     const int32_t slot = pos % block_size;
+    if (lb < 0 || lb >= static_cast<int32_t>(block_table.size())) {
+        throw std::out_of_range("logical block index out of block_table bounds");
+    }
     const int32_t phys_blk = block_table[lb];
+    if (phys_blk < 0 || phys_blk >= kv_manager_->num_blocks()) {
+        throw std::out_of_range("physical block id out of KV pool bounds");
+    }
 
     const size_t block_stride =
         static_cast<size_t>(cfg_.num_kv_heads) * block_size * cfg_.head_dim;

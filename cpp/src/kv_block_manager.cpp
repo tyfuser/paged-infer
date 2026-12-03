@@ -74,6 +74,7 @@ std::optional<std::vector<int32_t>> KVBlockManager::allocate_prompt(
 
     std::vector<int32_t> table;
     table.reserve(num_needed);
+    std::vector<std::pair<int32_t, BlockHashKey>> pending_cache_commits;
 
     uint64_t parent_hash = 0;
     int32_t cached_tokens = 0;
@@ -95,7 +96,6 @@ std::optional<std::vector<int32_t>> KVBlockManager::allocate_prompt(
                 phys_id = it->second;
                 PhysicalBlock& blk = blocks_[phys_id];
                 if (blk.ref_count == 0) {
-                    // Promote from evictable LRU pool back to active
                     auto lru_it = lru_pos_.find(phys_id);
                     if (lru_it != lru_pos_.end()) {
                         evictable_lru_.erase(lru_it->second);
@@ -115,10 +115,7 @@ std::optional<std::vector<int32_t>> KVBlockManager::allocate_prompt(
                     free_sequence(table);
                     return std::nullopt;
                 }
-                // Insert new full block into prefix cache for future sequences
-                blocks_[phys_id].is_cached = true;
-                blocks_[phys_id].cache_key = key;
-                prefix_cache_[key] = phys_id;
+                pending_cache_commits.emplace_back(phys_id, key);
                 parent_hash = h;
             }
         } else {
@@ -131,9 +128,7 @@ std::optional<std::vector<int32_t>> KVBlockManager::allocate_prompt(
                     free_sequence(table);
                     return std::nullopt;
                 }
-                blocks_[phys_id].is_cached = true;
-                blocks_[phys_id].cache_key = key;
-                prefix_cache_[key] = phys_id;
+                pending_cache_commits.emplace_back(phys_id, key);
                 parent_hash = h;
             } else {
                 phys_id = allocate_single_block();
@@ -145,6 +140,13 @@ std::optional<std::vector<int32_t>> KVBlockManager::allocate_prompt(
         }
 
         table.push_back(phys_id);
+    }
+
+    // Two-phase commit: only publish new prefix blocks after full prompt allocation succeeds
+    for (const auto& [pid, ckey] : pending_cache_commits) {
+        blocks_[pid].is_cached = true;
+        blocks_[pid].cache_key = ckey;
+        prefix_cache_[ckey] = pid;
     }
 
     if (out_cached_tokens != nullptr) {

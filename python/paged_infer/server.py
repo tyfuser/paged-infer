@@ -122,9 +122,23 @@ def create_server(
                 self._send_json(404, {"error": "not_found"})
                 return
 
-            length = int(self.headers.get("Content-Length", "0"))
+            raw_len = self.headers.get("Content-Length", "0")
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self._send_json(400, {"error": "invalid_content_length"})
+                return
+            if length < 0 or length > 1_048_576:
+                self._send_json(413, {"error": "payload_too_large"})
+                return
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            req = json.loads(raw.decode("utf-8"))
+            try:
+                req = json.loads(raw.decode("utf-8"))
+                if not isinstance(req, dict):
+                    raise ValueError("JSON body must be an object")
+            except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": f"invalid_json: {exc}"})
+                return
             messages = req.get("messages", [])
             max_tokens = min(int(req.get("max_tokens", 64)), 256)
             stream = bool(req.get("stream", False))
