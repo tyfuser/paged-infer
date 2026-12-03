@@ -220,10 +220,12 @@ QwenPagedEngine::QwenPagedEngine(
         cfg_.rms_norm_eps = hdr->rms_norm_eps;
         cfg_.rope_theta = hdr->rope_theta;
 
-        if (cfg_.hidden_size <= 0 || cfg_.intermediate_size <= 0 || cfg_.num_layers <= 0 ||
+        if (cfg_.quant_type < 0 || cfg_.quant_type > 2 ||
+            cfg_.hidden_size <= 0 || cfg_.intermediate_size <= 0 || cfg_.num_layers <= 0 ||
             cfg_.num_q_heads <= 0 || cfg_.num_kv_heads <= 0 || cfg_.head_dim <= 0 ||
-            cfg_.vocab_size <= 0 || (cfg_.num_q_heads % cfg_.num_kv_heads) != 0) {
-            throw std::runtime_error("Invalid .pinfer model dimensions in header");
+            (cfg_.head_dim % 2) != 0 || cfg_.vocab_size <= 0 ||
+            (cfg_.num_q_heads % cfg_.num_kv_heads) != 0) {
+            throw std::runtime_error("Invalid .pinfer model dimensions or quant_type in header");
         }
 
         const int32_t hw = static_cast<int32_t>(std::thread::hardware_concurrency());

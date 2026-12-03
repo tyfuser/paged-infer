@@ -53,31 +53,22 @@ flowchart LR
 
 ## Real Hardware Benchmarks
 
-### 1. Real `NVIDIA A800-SXM4-80GB` CUDA PagedAttention Kernel Benchmark (v1 vs v2 vs v3)
+### 1. Real `NVIDIA A800-SXM4-80GB` Strict Cold-L2 CUDA PagedAttention (`v5 GQA-Grouped + Split-KV`)
 
-Measured on **`NVIDIA A800-SXM4-80GB` (SM 8.0, `nvcc 12.6`, `-O3 -arch=sm_80`)** via [`cuda/bench_cuda_paged_attn.cu`](cuda/bench_cuda_paged_attn.cu) (`Q=32, KV=8 GQA, D=128, Block=16`, FP32):
-- **v1**: 1-warp (32 threads) per block, scalar KV loads, shared-memory accumulation (`max_abs_err = 6.706e-08`)
-- **v2**: 4-warp (128 threads) FlashDecoding block split + **128-bit `float4` vectorized coalesced loads** + pure register accumulation + cross-warp online-softmax merge (`max_abs_err = 4.470e-08`)
+Measured on **`NVIDIA A800-SXM4-80GB` (SM 8.0, 108 SMs, 40 MiB L2, `nvcc 12.6`, `-O3 -arch=sm_80`)** via [`cuda/bench_a800_rigorous.cu`](cuda/bench_a800_rigorous.cu) (`Q=32, KV=8 GQA, D=128, Block=16`, FP16):
+- **Benchmark Rigor**: PRNG non-zero FP16 Q/K/V tensors (no zero-page compression), randomly shuffled non-contiguous `block_table`, and a **96 MiB L2 cache flush before every timed iteration**.
+- **Kernel Design (`v5`)**: Launches `grid = (batch, num_kv_heads, num_splits)` so each CTA loads each physical KV block **once** for all `G = 4` Q heads (eliminating 4× redundant KV HBM reads) while splitting long sequences across `grid.z` to saturate all 108 SMs (`max_abs_err = 1.977e-05` vs CPU FP32 reference).
+- *(Note: `cuda/*.cu` are standalone A800/HIP kernels; `QwenPagedEngine` below executes end-to-end on CPU.)*
 
-| Batch | Seq Len | v1 Latency (us) | v2 Latency (us) | Speedup | v2 Effective HBM BW (GB/s) |
+| Batch | Seq Len | Splits | Cold-L2 Latency (us) | Effective HBM2e BW (GB/s) | % of A800 Peak (2,039 GB/s) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 2048 | 1,810.3 | **217.7** | **8.32x** | 77.2 |
-| 8 | 2048 | 2,646.8 | **367.9** | **7.20x** | 365.6 |
-| 32 | 2048 | 2,771.1 | **523.9** | **5.29x** | **1,026.7** |
-| 32 | 4096 | 5,562.4 | **1,059.5** | **5.25x** | **1,014.5** |
-| 64 | 4096 | 6,081.0 | **2,723.8** | **2.23x** | 789.2 |
-| 32 | 8192 | 11,156.1 | **2,248.8** | **4.96x** | 955.4 |
-
-#### v3 FP16 FlashDecoding Split-KV for Low-Batch Long-Context ([`cuda/bench_cuda_fp16_splitkv.cu`](cuda/bench_cuda_fp16_splitkv.cu))
-- Splits KV blocks across `grid.z` (`NUM_SPLITS = 8..16`) with a 2-stage log-sum-exp reduction (`max_abs_err = 1.891e-05` vs CPU FP32 reference), eliminating SM under-utilization at `Batch = 1`:
-  - `Batch=1, Seq=2048 (splits=8)`: **`58.4 us`** (**31.0x** faster than v1 `1,810.3 us`, **3.73x** faster than v2 `217.7 us`)
-  - `Batch=1, Seq=8192 (splits=16)`: **`203.0 us`**
-
-#### v4 Strict Cold-L2 GQA-Grouped FP16 Kernel ([`cuda/bench_a800_rigorous.cu`](cuda/bench_a800_rigorous.cu))
-- Eliminates 4× redundant GQA KV reads by launching `grid = (batch, num_kv_heads)` (each CTA loads each physical KV block once and serves all `G = 4` Q heads simultaneously).
-- Benchmarked with **non-zero random FP16 tensors**, **shuffled non-contiguous `block_table`**, and a **96 MiB L2 cache flush before every timed iteration** (`max_abs_err = 2.101e-05` vs CPU FP32):
-  - `Batch=32, Seq=4096`: **`1,360.6 us`** (**1.73x** faster than Q-per-CTA v3 even under cold L2)
-  - `Batch=64, Seq=4096`: **`1,522.1 us`** (**3.18x** faster than Q-per-CTA v3), **`706.1 GB/s`** strict cold-L2 HBM2e bandwidth (`34.6%` of A800 2,039 GB/s peak)
+| 1 | 2048 | 16 | **57.7** | 145.6 | 7.1% |
+| 1 | 8192 | 32 | **110.1** | 304.9 | 15.0% |
+| 8 | 2048 | 8 | **115.6** | 581.8 | 28.5% |
+| 32 | 2048 | 4 | **383.8** | 700.9 | 34.4% |
+| 32 | 4096 | 4 | **744.1** | 722.2 | 35.4% |
+| 64 | 4096 | 2 | **1,460.3** | **736.0** | **36.1%** |
+| 64 | 8192 | 2 | 5,370.6 | 400.1 | 19.6% |
 
 ### 2. Real `Qwen2.5-0.5B-Instruct` End-to-End Inference, PyTorch Parity & Prefix Caching (Apple Silicon CPU)
 

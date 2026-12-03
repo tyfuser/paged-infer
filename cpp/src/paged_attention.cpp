@@ -27,7 +27,14 @@ void paged_attention_decode(
     const int32_t block_stride = cfg.num_kv_heads * cfg.block_size * cfg.head_dim;
     const int32_t kv_head_stride = cfg.block_size * cfg.head_dim;
 
-    std::vector<float> acc(cfg.head_dim, 0.0f);
+    constexpr int32_t kStackAccMax = 256;
+    float stack_acc[kStackAccMax];
+    std::vector<float> heap_acc;
+    float* acc = stack_acc;
+    if (cfg.head_dim > kStackAccMax) {
+        heap_acc.resize(cfg.head_dim);
+        acc = heap_acc.data();
+    }
 
     for (int32_t qh = 0; qh < cfg.num_q_heads; ++qh) {
         const int32_t kvh = qh / group_size;
@@ -37,7 +44,7 @@ void paged_attention_decode(
         // Online softmax state (FlashDecoding / PagedAttention style)
         float m_i = -std::numeric_limits<float>::infinity();
         float l_i = 0.0f;
-        std::fill(acc.begin(), acc.end(), 0.0f);
+        std::fill(acc, acc + cfg.head_dim, 0.0f);
 
         const int32_t num_logical_blocks = (seq_len + cfg.block_size - 1) / cfg.block_size;
         for (int32_t lb = 0; lb < num_logical_blocks; ++lb) {
